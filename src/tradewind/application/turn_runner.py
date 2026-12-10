@@ -22,6 +22,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
@@ -55,6 +56,7 @@ from tradewind.domain.errors import (
 )
 from tradewind.domain.events import Event, ItemCompleted, TurnCompleted, TurnFailed, TurnStarted
 from tradewind.domain.models import (
+    BuiltinTools,
     CustomizationDecision,
     HistoryScope,
     ModelSpec,
@@ -68,6 +70,7 @@ from tradewind.domain.models import (
     TurnStatus,
     Verdict,
     WebAccess,
+    builtin_from_snapshot,
     customization_notice,
     timeout_notice,
     web_from_snapshot,
@@ -594,6 +597,40 @@ def _check_web_support(backend: Backend, web: WebAccess | None) -> None:
             )
 
 
+def _check_builtin_support(
+    backend: Backend,
+    builtin: BuiltinTools | None,
+    row_cwd: str | None,
+    snapshot_cwd: str | None,
+) -> None:
+    """Refuse, before `prepare_turn` and `TurnStarted`, built-in tools on a
+    backend that does not offer them, or without a usable workspace.
+
+    The engine works in the session row's `cwd`, which `resume(options=...)`
+    does not rewrite, so the row's `cwd` is checked, and it must equal the
+    snapshot's (the gate's workspace).
+
+    Failure modes:
+        Unsupported: a setting without `supports_builtin_tools`.
+        ConfigError: a setting without a `cwd`, with a relative `cwd` (every
+            path check would resolve against the process's), or with a
+            snapshot `cwd` that differs from the row's.
+    """
+    if builtin is None:
+        return
+    if not backend.capabilities().supports_builtin_tools:
+        raise Unsupported(f"built-in tools are not offered on backend {backend.name!r}")
+    if row_cwd is None:
+        raise ConfigError("built-in tools need a cwd: set SessionOptions.cwd")
+    if snapshot_cwd != row_cwd:
+        raise ConfigError(
+            f"the cwd of a session cannot change: the session has {row_cwd!r}, "
+            f"the options have {snapshot_cwd!r}"
+        )
+    if not os.path.isabs(row_cwd):
+        raise ConfigError(f"built-in tools: the session cwd must be absolute, got {row_cwd!r}")
+
+
 class TurnRunner:
     """Orchestrates one turn per `execute()` call (see module docstring)."""
 
@@ -791,6 +828,10 @@ class TurnRunner:
             _check_governance_support(backend, permission_mode, policy_rules)
             web = web_from_snapshot(snapshot)
             _check_web_support(backend, web)
+            builtin = builtin_from_snapshot(snapshot)
+            _check_builtin_support(
+                backend, builtin, session_row.cwd, cast("str | None", snapshot.get("cwd"))
+            )
             if (
                 web is not None
                 and web.fetch
@@ -1020,6 +1061,7 @@ class TurnRunner:
                     engine_started=watch.started,
                     engine_closing=watch.snapshot,
                     web=web,
+                    builtin=builtin,
                 )
                 self._watches[session_id] = watch
                 report_ctx = ctx

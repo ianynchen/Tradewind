@@ -133,7 +133,7 @@ class FakeGovernedBackend(Backend):
     so a refusal proves the runner's check. `patterns` are its
     `customization_patterns()` (06 §1); none by default. `web_search` and
     `fetch_url` are its web capability modes (07 §2); test-only, as real
-    backends keep both `None`.
+    backends keep both `None`. `builtin_tools` sets `supports_builtin_tools`.
     """
 
     name: ClassVar[BackendName] = "codex"
@@ -155,6 +155,7 @@ class FakeGovernedBackend(Backend):
         patterns: list[CustomizationPattern] | None = None,
         web_search: WebMode | None = None,
         fetch_url: WebMode | None = None,
+        builtin_tools: bool = False,
     ) -> None:
         super().__init__(profile, native_config)
         self._script = script
@@ -168,6 +169,7 @@ class FakeGovernedBackend(Backend):
         self._patterns = patterns or []
         self._web_search = web_search
         self._fetch_url = fetch_url
+        self._builtin_tools = builtin_tools
         self._interrupts: dict[str, asyncio.Event] = {}
         self.calls: list[str] = []
         self.contexts: list[TurnContext] = []
@@ -193,6 +195,7 @@ class FakeGovernedBackend(Backend):
             supports_action_policy=self._action_policy,
             web_search=self._web_search,
             fetch_url=self._fetch_url,
+            supports_builtin_tools=self._builtin_tools,
         )
 
     def floor_rules(self) -> list[Rule]:

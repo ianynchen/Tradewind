@@ -43,6 +43,7 @@ from tradewind.domain.events import (
 )
 from tradewind.domain.models import (
     ApiKeyAuth,
+    BuiltinTools,
     ModelSpec,
     Profile,
     SessionOptions,
@@ -447,6 +448,76 @@ async def test_a_bare_resume_keeps_the_stored_workspace(tmp_path: Path) -> None:
     await resumed.run("go")
 
     assert fake.decisions == [("file_read", "deny")]
+
+
+# --- built-in tools ---------------------------------------------------------
+
+_BUILTIN = BuiltinTools(tools=("Read", "Bash"), allowed_domains=("example.com",))
+
+
+async def test_builtin_tools_need_the_capability(tmp_path: Path) -> None:
+    tw, fake = _tradewind(tmp_path, [Say("ok")])
+    session = await tw.create(_ID, SessionOptions(cwd=tmp_path, builtin=_BUILTIN))
+
+    with pytest.raises(Unsupported, match="built-in tools are not offered on backend"):
+        await session.run("go")
+
+    assert fake.calls == []
+
+
+async def test_builtin_tools_need_a_cwd(tmp_path: Path) -> None:
+    tw, fake = _tradewind(tmp_path, [Say("ok")], builtin_tools=True)
+    session = await tw.create(_ID, SessionOptions(builtin=_BUILTIN))
+
+    with pytest.raises(ConfigError, match="built-in tools need a cwd"):
+        await session.run("go")
+
+    assert fake.calls == []
+
+
+async def test_builtin_tools_reach_the_context_after_a_bare_resume(tmp_path: Path) -> None:
+    tw, fake = _tradewind(tmp_path, [Say("ok")], builtin_tools=True)
+    await tw.create(_ID, SessionOptions(cwd=tmp_path, builtin=_BUILTIN))
+
+    resumed = await tw.resume(_ID)
+    await resumed.run("go")
+
+    assert fake.contexts[-1].builtin == _BUILTIN
+
+
+async def test_builtin_tools_check_the_cwd_of_the_session_row(tmp_path: Path) -> None:
+    """`resume(options=...)` rewrites the snapshot but not the row's `cwd`,
+    and the engine works in the row's: the check reads the row."""
+    tw, fake = _tradewind(tmp_path, [Say("ok")], builtin_tools=True)
+    await tw.create(_ID, SessionOptions())
+
+    session = await tw.resume(_ID, SessionOptions(cwd=tmp_path, builtin=_BUILTIN))
+
+    with pytest.raises(ConfigError, match="built-in tools need a cwd"):
+        await session.run("go")
+    assert fake.calls == []
+
+
+async def test_builtin_tools_cannot_change_the_cwd_of_a_session(tmp_path: Path) -> None:
+    tw, fake = _tradewind(tmp_path, [Say("ok")], builtin_tools=True)
+    other = tmp_path / "other"
+    other.mkdir()
+    await tw.create(_ID, SessionOptions(cwd=tmp_path))
+
+    session = await tw.resume(_ID, SessionOptions(cwd=other, builtin=_BUILTIN))
+
+    with pytest.raises(ConfigError, match="cwd of a session cannot change"):
+        await session.run("go")
+    assert fake.calls == []
+
+
+async def test_builtin_tools_need_an_absolute_cwd(tmp_path: Path) -> None:
+    tw, fake = _tradewind(tmp_path, [Say("ok")], builtin_tools=True)
+    session = await tw.create(_ID, SessionOptions(cwd=Path("relative/ws"), builtin=_BUILTIN))
+
+    with pytest.raises(ConfigError, match="cwd must be absolute"):
+        await session.run("go")
+    assert fake.calls == []
 
 
 # --- process report (05 §3.4) -----------------------------------------------

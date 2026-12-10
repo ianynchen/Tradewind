@@ -90,7 +90,8 @@ class Backend(ABC):
         # supports_interactive_permissions, supports_in_process_tools,
         # supports_native_resume, supports_fork, supports_transcript_read,
         # supports_tool_round_cap (FR-8), supports_engine_auto,
-        # supports_work_supervisor, supports_action_policy (FR-11)
+        # supports_work_supervisor, supports_action_policy (FR-11),
+        # supports_builtin_tools (component 08)
 
     async def prepare_turn(self, ctx: TurnContext) -> None: ...
         # default no-op; runs ordered preflight checks before TurnStarted (FR-11.5)

@@ -2384,3 +2384,422 @@ async def test_the_model_spec_effort_is_passed_to_the_sdk(
     [event async for event in backend.run(_make_ctx(output_schema=None, effort=effort))]
 
     assert cast(Any, captured[0]).effort == effort
+
+
+# --- built-in tools (docs/components/08-builtin-tools.md) ---
+
+
+def _builtin_setting(tmp_path: Any, **changes: Any) -> Any:
+    from tradewind.domain.models import BuiltinTools
+
+    values: dict[str, Any] = {
+        "tools": ("Read", "Bash"),
+        "writable": (tmp_path / "out",),
+        "deny_read": (tmp_path / "secret",),
+        "allowed_domains": ("pypi.org",),
+        "env_allow": ("PATH",),
+    }
+    return BuiltinTools(**{**values, **changes})
+
+
+def _builtin_ctx(tmp_path: Any, builtin: Any, **changes: Any) -> TurnContext:
+    (tmp_path / "ws").mkdir(exist_ok=True)
+    ctx = _make_ctx(output_schema=None, **changes)
+    ctx.session.cwd = str(tmp_path / "ws")
+    ctx.builtin = builtin
+    return ctx
+
+
+def _options(ctx: TurnContext, profile: Profile | None = None) -> Any:
+    backend = ClaudeBackend(profile or _profile(), NativeStoreConfig())
+    return backend._build_options(ctx, [], [False], [None])
+
+
+def test_options_without_builtin_are_unchanged() -> None:
+    options = _options(_make_ctx(output_schema=None))
+
+    assert options.tools == []
+    assert options.sandbox is None
+    assert options.settings is None
+    assert options.add_dirs == []
+    assert list(options.hooks) == ["PreCompact"]
+
+
+def test_options_with_builtin(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import os
+
+    monkeypatch.setenv("TW_NOT_ALLOWED", "x")
+    (tmp_path / "secret").mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "secret")
+    builtin = _builtin_setting(tmp_path, deny_read=(link,))
+    ctx = _builtin_ctx(tmp_path, builtin)
+    ctx.web = WebAccess(search=True, fetch=False)
+
+    options = _options(ctx)
+
+    assert options.tools == ["Read", "Bash", "WebSearch"]
+    assert options.sandbox == {
+        "enabled": True,
+        "failIfUnavailable": True,
+        "autoAllowBashIfSandboxed": False,
+        "allowUnsandboxedCommands": False,
+        "network": {"allowedDomains": ["pypi.org"]},
+    }
+    deny = json.loads(options.settings)["permissions"]["deny"]
+    for path in (str(link), os.path.realpath(link)):
+        assert f"Read(/{path})" in deny
+        assert f"Read(/{path}/**)" in deny
+    assert [str(p) for p in options.add_dirs] == [str(tmp_path / "out")]
+    assert options.setting_sources == []
+    assert options.strict_mcp_config is True
+    assert options.env["TW_NOT_ALLOWED"] == ""
+    assert "PATH" not in options.env
+
+
+async def test_builtin_hook_asks(tmp_path: Any) -> None:
+    options = _options(_builtin_ctx(tmp_path, _builtin_setting(tmp_path)))
+
+    (matcher,) = options.hooks["PreToolUse"]
+    out = await matcher.hooks[0]({"tool_name": "Read", "tool_input": {}}, "t1", cast(Any, None))
+
+    assert matcher.matcher == "Read|Bash"
+    assert out["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
+    assert out["hookSpecificOutput"]["permissionDecision"] == "ask"
+
+
+async def test_builtin_tools_need_a_subscription_profile(tmp_path: Any) -> None:
+    from pydantic import SecretStr
+
+    from tradewind.domain.models import ApiKeyAuth
+
+    profile = Profile(
+        backend="claude",
+        auth=ApiKeyAuth(api_key=SecretStr("sk-fake")),
+        models={"standard": ModelSpec(model="claude-sonnet-4-5")},
+    )
+    backend = ClaudeBackend(profile, NativeStoreConfig())
+    ctx = _builtin_ctx(tmp_path, _builtin_setting(tmp_path))
+    events: list[object] = []
+
+    with pytest.raises(Unsupported, match="built-in tools need a subscription profile"):
+        async for event in backend.run(ctx):
+            events.append(event)
+
+    assert events == []  # raised before TurnStarted
+
+
+def test_the_backend_offers_builtin_tools_and_its_floor() -> None:
+    backend = ClaudeBackend(_profile(), NativeStoreConfig())
+
+    assert backend.capabilities().supports_builtin_tools is True
+    assert [r.id for r in backend.floor_rules()] == ["floor.builtin_write_outside"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "tool_input", "kind", "fields", "missing"),
+    [
+        (
+            "Bash",
+            {"command": "ls"},
+            "shell",
+            {"command": "ls", "cwd": "$ws", "sandboxed": True, "interactive": False},
+            False,
+        ),
+        ("Bash", {}, "shell", None, True),
+        (
+            "Read",
+            {"file_path": "a.txt"},
+            "file_read",
+            {"path": "$ws/a.txt", "in_workspace": True},
+            False,
+        ),
+        ("Read", {"file_path": "/etc/hosts"}, "file_read", {"in_workspace": False}, False),
+        ("Read", {}, "file_read", None, True),
+        ("Glob", {"pattern": "*.py"}, "file_read", {"path": "$ws", "in_workspace": True}, False),
+        ("Grep", {"pattern": "x", "path": "/etc"}, "file_read", {"in_workspace": False}, False),
+        (
+            "Grep",
+            {"pattern": "x", "path": "~/.aws"},
+            "file_read",
+            {"path": "$home/.aws", "in_workspace": False},
+            False,
+        ),
+        (
+            "Grep",
+            {"pattern": "x", "path": " $ws/sub"},
+            "file_read",
+            {"path": "$ws/sub", "in_workspace": True},
+            False,
+        ),
+        (
+            "Glob",
+            {"pattern": "$home/.ssh/*"},  # an absolute pattern: `path` is ignored by the CLI
+            "file_read",
+            {"path": "$home/.ssh", "in_workspace": False},
+            False,
+        ),
+        (
+            "Glob",
+            {"pattern": "$home/.ssh/*", "path": "$ws"},
+            "file_read",
+            {"path": "$home/.ssh", "in_workspace": False},
+            False,
+        ),
+        (
+            "Glob",
+            {"pattern": "$ws/sub/**/*.py"},
+            "file_read",
+            {"path": "$ws/sub", "in_workspace": True},
+            False,
+        ),
+        (
+            "Glob",
+            {"pattern": "../*.txt"},  # a relative pattern is resolved from the search folder
+            "file_read",
+            {"in_workspace": False},
+            False,
+        ),
+        (
+            "Glob",
+            {"pattern": "src/*.py"},
+            "file_read",
+            {"path": "$ws/src", "in_workspace": True},
+            False,
+        ),
+        (
+            "Edit",
+            {"file_path": "a.txt"},
+            "file_write",
+            {
+                "changes": [{"path": "$ws/a.txt", "change": "update", "in_workspace": True}],
+                "writable": True,
+            },
+            False,
+        ),
+        (
+            "Write",
+            {"file_path": "new.txt"},
+            "file_write",
+            {
+                "changes": [{"path": "$ws/new.txt", "change": "add", "in_workspace": True}],
+                "writable": True,
+            },
+            False,
+        ),
+        (
+            "Write",
+            {"file_path": "a.txt"},
+            "file_write",
+            {
+                "changes": [{"path": "$ws/a.txt", "change": "update", "in_workspace": True}],
+                "writable": True,
+            },
+            False,
+        ),
+        ("Write", {}, "file_write", None, True),
+    ],
+)
+def test_builtin_actions(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    tool_input: dict[str, Any],
+    kind: str,
+    fields: dict[str, Any] | None,
+    missing: bool,
+) -> None:
+    import json
+    import os
+
+    from tradewind.adapters.claude_backend import claude_builtin_action
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.txt").write_text("x")
+    root = os.path.realpath(ws)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+    def sub(text: str) -> str:
+        return text.replace("$ws", root).replace("$home", str(tmp_path / "home"))
+
+    tool_input = json.loads(sub(json.dumps(tool_input)))
+    action = claude_builtin_action(tool, tool_input, cwd=str(ws), writable=[])
+
+    assert action.kind == kind
+    assert action.missing_critical_field is missing
+    assert (action.backend, action.native_name, action.native_args) == ("claude", tool, tool_input)
+    if fields is not None:
+        expected = json.loads(sub(json.dumps(fields)))
+        assert {k: action.fields[k] for k in expected} == expected
+
+
+@pytest.mark.parametrize(
+    ("path", "allowed"),
+    [
+        ("a.txt", True),
+        ("sub/new.txt", True),
+        ("$out/x.txt", True),
+        ("$outside/x.txt", False),
+        ("link/x.txt", False),  # a symlink in the cwd that points outside
+        (".git/hooks/x", False),
+        (".GIT/config", False),
+        ("sub/.Git/config", False),
+        ("$out/.git/config", False),
+        ("~/x", False),  # the CLI expands `~`; it is not a folder in the cwd
+        ("~/.zshrc", False),
+        (" /etc/x", False),  # the CLI trims white space
+        (" a.txt", True),
+    ],
+)
+async def test_builtin_write_floor(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, path: str, allowed: bool
+) -> None:
+    from tradewind.adapters.claude_backend import builtin_floor, claude_builtin_action
+    from tradewind.application.policy_gate import PolicyGate
+    from tradewind.domain.policy import Rule, TurnVars
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    allow_all_writes = Rule(id="caller.allow_writes", kind="file_write", where={}, outcome="allow")
+
+    ws, out, outside = tmp_path / "ws", tmp_path / "out", tmp_path / "outside"
+    for folder in (ws, out, outside):
+        folder.mkdir()
+    (ws / "link").symlink_to(outside)
+    gate = PolicyGate(
+        broker=cast(Any, _AllowBroker()),
+        backend="claude",
+        floor=builtin_floor(),
+        caller=[allow_all_writes],  # the floor beats a caller's allow rule
+        defaults=[],
+        turn=TurnVars(
+            mode="broker", engine_mode=None, shim_server=None, workspace=str(ws), result_tool=None
+        ),
+        has_broker=False,
+        emit=[].append,
+    )
+    target = path.replace("$outside", str(outside)).replace("$out", str(out))
+    action = claude_builtin_action("Write", {"file_path": target}, cwd=str(ws), writable=[out])
+
+    decision = await gate.gate(action, broker_name="Write", broker_args={"file_path": target})
+
+    assert (decision.outcome == "allow") is allowed
+
+
+async def test_a_caller_rule_can_deny_git_push(tmp_path: Any) -> None:
+    from claude_agent_sdk import PermissionResultAllow, PermissionResultDeny, ToolPermissionContext
+
+    from tradewind.adapters.claude_backend import _make_can_use_tool
+    from tradewind.domain.policy import Matcher, Rule
+
+    rule = Rule(
+        id="caller.no_push",
+        kind="shell",
+        where={"command": Matcher("regex", r"\bgit\s+push\b")},
+        outcome="deny",
+        reason="no push",
+    )
+    can_use_tool = _make_can_use_tool(
+        _policy(_AllowBroker(), caller=[rule]),
+        [],
+        [False],
+        [None],
+        builtin=_builtin_setting(tmp_path),
+        cwd=str(tmp_path),
+    )
+    context = ToolPermissionContext(tool_use_id="t1")
+
+    pushed = await can_use_tool("Bash", {"command": "git push origin x"}, context)
+    status = await can_use_tool("Bash", {"command": "git status"}, context)
+
+    assert isinstance(pushed, PermissionResultDeny)
+    assert isinstance(status, PermissionResultAllow)
+
+
+async def test_sandbox_network_access_is_denied_at_once(tmp_path: Any) -> None:
+    """The CLI asks for a host outside `allowedDomains` as the tool
+    `SandboxNetworkAccess`, whose id the stream never shows. On a capped turn
+    the round cap would wait for that id for ever, so the denial comes first."""
+    from claude_agent_sdk import PermissionResultDeny, ToolPermissionContext
+
+    from tradewind.adapters.claude_backend import _CallerRoundCap, _make_can_use_tool
+
+    asked: list[str] = []
+
+    class _Broker:
+        async def decide(self, tool_name: str, _tool_input: dict[str, object]) -> Verdict:
+            asked.append(tool_name)
+            return "allow"
+
+    pending: list[Any] = []
+    can_use_tool = _make_can_use_tool(
+        _policy(_Broker()),
+        pending,
+        [False],
+        [None],
+        _CallerRoundCap(1),
+        builtin=_builtin_setting(tmp_path),
+        cwd=str(tmp_path),
+    )
+
+    with anyio.fail_after(1):
+        result = await can_use_tool(
+            "SandboxNetworkAccess",
+            {"host": "example.com"},
+            ToolPermissionContext(tool_use_id="never-shown"),
+        )
+
+    assert isinstance(result, PermissionResultDeny)
+    assert result.interrupt is False
+    assert asked == []
+    (event,) = pending
+    assert isinstance(event, PermissionRequested)
+    assert event.verdict == "deny"
+    assert "example.com" in (event.reason or "")
+
+
+def test_builtin_env_cannot_set_an_auth_variable(tmp_path: Any) -> None:
+    """`BuiltinTools.env` goes to the engine and its shell, so an auth
+    variable in it is blanked like one in the parent's environment."""
+    builtin = _builtin_setting(tmp_path, env={"ANTHROPIC_API_KEY": "sk-fake", "GIT_X": "1"})
+
+    options = _options(_builtin_ctx(tmp_path, builtin))
+
+    assert options.env["ANTHROPIC_API_KEY"] == ""
+    assert options.env["GIT_X"] == "1"
+
+
+@pytest.mark.parametrize("scope", ["no_setting", "no_cwd"])
+async def test_a_builtin_tool_name_never_becomes_a_caller_tool(tmp_path: Any, scope: str) -> None:
+    """A caller tool arrives as `mcp__tradewind__<name>`, so a bare built-in
+    name without the setting or a cwd is denied, not mapped to `caller_tool`
+    (where the floor's `writable` rule would never match)."""
+    from claude_agent_sdk import PermissionResultDeny, ToolPermissionContext
+
+    from tradewind.adapters.claude_backend import _make_can_use_tool
+
+    asked: list[str] = []
+
+    class _Broker:
+        async def decide(self, tool_name: str, _tool_input: dict[str, object]) -> Verdict:
+            asked.append(tool_name)
+            return "allow"
+
+    pending: list[Any] = []
+    can_use_tool = _make_can_use_tool(
+        _policy(_Broker()),
+        pending,
+        [False],
+        [None],
+        builtin=_builtin_setting(tmp_path) if scope == "no_cwd" else None,
+        cwd=None,
+    )
+
+    result = await can_use_tool(
+        "Write", {"file_path": "/etc/x"}, ToolPermissionContext(tool_use_id="t1")
+    )
+
+    assert isinstance(result, PermissionResultDeny)
+    assert asked == []
+    assert [e.verdict for e in pending if isinstance(e, PermissionRequested)] == ["deny"]

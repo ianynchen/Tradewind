@@ -24,7 +24,7 @@ PATH entry). Revisit if an engine starts to treat "" as a set value.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from tradewind.domain.models import SubscriptionAuth
@@ -67,3 +67,25 @@ def engine_env(
     for name in removed:
         _logger.debug("auth variable removed from the engine environment", extra={"env_var": name})
     return EngineEnv(removed=removed)
+
+
+def allowlisted_env(
+    allow: Sequence[str], env: Mapping[str, str], base: Mapping[str, str]
+) -> dict[str, str]:
+    """The engine's `env` option for a session with built-in tools: "" for
+    each name in `base` that `allow` does not keep, then `env` on top.
+
+    An `allow` entry is an exact name, or a prefix when it ends with `*`
+    (`LC_*`). The caller's shell must not hand its variables to the
+    engine's own Bash tool (a token in `base` reaches every command).
+    "" reads as unset for the shell child (live check, CLI 2.1.332).
+    Values are never read or logged; `base` is only read.
+    """
+    blank = {
+        name: ""
+        for name in base
+        if not any(
+            name.startswith(entry[:-1]) if entry.endswith("*") else name == entry for entry in allow
+        )
+    }
+    return {**blank, **env}

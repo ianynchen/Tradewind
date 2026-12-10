@@ -247,3 +247,15 @@ def test_langchain_cursor_have_no_vars_and_no_version() -> None:
         # D8: no engine parts. An API key is LangChain's intended auth.
         assert backend.auth_env_vars() == frozenset()
         assert backend.engine_version() is None
+
+
+def test_allowlisted_env() -> None:
+    """Built-in tools: every name in the base environment that the allowlist
+    does not keep becomes "", then the session's own `env` is applied."""
+    from tradewind.application.engine_env import allowlisted_env
+
+    base = {"PATH": "/bin", "LC_ALL": "C", "TOKEN": "x"}
+
+    env = allowlisted_env(("PATH", "LC_*"), {"GIT_TERMINAL_PROMPT": "0"}, base)
+
+    assert env == {"TOKEN": "", "GIT_TERMINAL_PROMPT": "0"}

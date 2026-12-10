@@ -99,7 +99,7 @@ These are **not flagged**, after triage:
 | What | Why it is a non-issue |
 |---|---|
 | `CLAUDE.md`, `AGENTS.md` | text (D5) |
-| Claude `.claude/skills/`, `.claude/agents/`, `.claude/commands/`; plugin folders | built-in tools are off (`tools=[]` → `--tools ""`), so Skill and Agent cannot run. The prompt rule blocks slash commands. Plugins load only when a settings file enables them, and settings files are flagged. The absence of the Skill tool is verified in the bundle only; not checked live. |
+| Claude `.claude/skills/`, `.claude/agents/`, `.claude/commands/`; plugin folders | built-in tools are off (`tools=[]` → `--tools ""`), so Skill and Agent cannot run; with `SessionOptions.builtin` only the named file and shell tools are on (08), still not Skill or Agent. The prompt rule blocks slash commands. Plugins load only when a settings file enables them, and settings files are flagged. The absence of the Skill tool is verified in the bundle only; not checked live. |
 | Codex `.agents/skills/` | text and scripts. A script runs only through Codex's shell, and the broker gates that shell. |
 | Codex hooks | Codex runs a hook only after its hash is trusted ("New hook - review required"). The engine's gate is stronger than a scan. |
 

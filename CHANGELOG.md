@@ -14,6 +14,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the release notes are generated from the PRs merged since the previous tag.
 
 ### Added
+- `SessionOptions.builtin` (`BuiltinTools`): a session turns on the Claude Code engine's own file
+  and shell tools (`Read`, `Edit`, `Write`, `Glob`, `Grep`, `Bash`) in its Bash sandbox, with every
+  call through the policy gate as a `shell`, `file_read` or `file_write` action. The setting names
+  the writable folders, the `deny_read` paths, the allowed network domains and the environment
+  variables the engine keeps. It is stored with the session, so a bare `resume` keeps it. The
+  runner refuses it on a backend without `Capabilities.supports_builtin_tools` and without a `cwd`;
+  the Claude backend offers it, on a subscription profile only. Its floor rule
+  `floor.builtin_write_outside` denies a write outside the writable folders and in `.git`. See
+  `docs/components/08-builtin-tools.md` and ADR-0007. The runner also checks that the session
+  row's `cwd` is set, absolute and equal to the options' `cwd`.
 - The Claude backend passes `ModelSpec.effort` to the SDK (`ClaudeAgentOptions.effort`); before,
   the setting was ignored and every Claude session ran at the SDK's default effort. `EffortLevel`
   also takes `"max"`, the SDK's highest level; the Codex backend, whose highest level is `"xhigh"`,
