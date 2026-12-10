@@ -46,6 +46,11 @@ serve every call, through two SDK-provided seams:
     filesystem/shell access no `SessionOptions.tools`/`mcp_servers` ever
     asked for. Flagged for controller confirmation alongside the point
     above; nothing in the task-10 brief states this explicitly.
+  - With `SessionOptions.builtin` set (08-builtin-tools), `tools` also
+    lists the named built-ins (`Read`, `Edit`, `Write`, `Glob`, `Grep`,
+    `Bash`). Bash runs in the CLI's sandbox, a `PreToolUse` hook makes the
+    CLI ask `can_use_tool` for every call, and each call goes through the
+    gate as `shell`, `file_read` or `file_write` (`claude_builtin_action`).
 
 `NormalizedMessage.content` shapes this adapter reads/writes mirror
 `LangchainBackend`'s own convention (its module docstring) since both track
@@ -90,9 +95,11 @@ SDK's own default).
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 from collections.abc import AsyncIterator, Sequence
+from pathlib import Path
 from typing import Any, ClassVar, cast
 
 import anyio
@@ -132,7 +139,7 @@ from claude_agent_sdk import (
 )
 
 from tradewind.application.config import NativeStoreConfig
-from tradewind.application.engine_env import engine_env
+from tradewind.application.engine_env import allowlisted_env, engine_env
 from tradewind.application.policy_gate import PolicyGate, caller_tool_action
 from tradewind.application.ports import Backend, TurnContext
 from tradewind.application.supervisor import WorkSupervisor
@@ -150,17 +157,19 @@ from tradewind.domain.events import (
 )
 from tradewind.domain.models import (
     BackendName,
+    BuiltinTools,
     Capabilities,
     EndReason,
     NormalizedMessage,
     Profile,
     SessionRow,
+    SubscriptionAuth,
     TurnResult,
     engine_compaction_record,
     resume_degraded_notice,
     retry_notice,
 )
-from tradewind.domain.policy import Action, TurnVars, floor_tradewind
+from tradewind.domain.policy import Action, Matcher, Rule, TurnVars, floor_tradewind
 
 _logger = logging.getLogger(__name__)
 
@@ -196,8 +205,9 @@ _MCP_SERVER_NAME = "tradewind"
 
 # The CLI's own structured-output tool (added by `--json-schema`). Built-in
 # tools are disabled (`tools=[]`, except `WebSearch` when the session turns
-# search on) and every caller tool arrives prefixed
-# `mcp__tradewind__`, so this bare name can only ever be that tool.
+# search on, and the `BuiltinTools` the session names) and every caller tool
+# arrives prefixed `mcp__tradewind__`, so this bare name can only ever be
+# that tool.
 _STRUCTURED_OUTPUT_TOOL = "StructuredOutput"
 
 # The CLI's own search tool, the only built-in left on, and only when the
@@ -217,6 +227,107 @@ def claude_web_search_action(tool_input: dict[str, object]) -> Action:
         summary=query if isinstance(query, str) else "",
         missing_critical_field=not isinstance(query, str),
     )
+
+
+# The built-in tools a session can name (`BuiltinTools.tools`); they arrive
+# bare, like `WebSearch`.
+_BUILTIN_TOOL_NAMES = frozenset({"Read", "Edit", "Write", "Glob", "Grep", "Bash"})
+
+# The CLI asks for a host outside `allowedDomains` as this "tool" (live check,
+# CLI 2.1.332); it is not a call of the model, so the stream never shows its id.
+_SANDBOX_NETWORK_TOOL = "SandboxNetworkAccess"
+
+
+def _resolved(path: str | Path, cwd: str) -> Path:
+    """`path` made absolute against the session's `cwd` (never the process's)
+    with symlinks followed; a part that does not exist yet stays as written
+    below its existing parent folders."""
+    return (Path(cwd) / path).resolve()
+
+
+def _is_writable(target: Path, cwd: str, writable: Sequence[Path]) -> bool:
+    """Whether `target` (resolved) is in the `cwd` or a writable folder, with
+    no `.git` (any letter case) below that folder: the caller's own git would
+    later run a hook or config written there, outside the sandbox."""
+    for root in (_resolved(cwd, cwd), *(_resolved(w, cwd) for w in writable)):
+        if target.is_relative_to(root) and all(
+            part.lower() != ".git" for part in target.relative_to(root).parts
+        ):
+            return True
+    return False
+
+
+def claude_builtin_action(
+    tool_name: str, tool_input: dict[str, object], *, cwd: str, writable: Sequence[Path]
+) -> Action:
+    """The `Action` for a built-in tool call (08 §3). `path` fields are
+    absolute and resolved against `cwd`; `in_workspace` and `writable` are
+    security fields, decided on the resolved path. `sandboxed` is True
+    because the sandbox is set not to allow unsandboxed commands."""
+    critical = "command" if tool_name == "Bash" else "file_path"
+    value = tool_input.get(critical)
+    missing = tool_name not in ("Glob", "Grep") and not isinstance(value, str)
+    root = _resolved(cwd, cwd)
+    common: dict[str, Any] = {
+        "backend": "claude",
+        "native_name": tool_name,
+        "native_args": tool_input,
+        "missing_critical_field": missing,
+    }
+    if tool_name == "Bash":
+        return Action(
+            kind="shell",
+            fields={"command": value, "cwd": cwd, "sandboxed": True, "interactive": False},
+            summary=value if isinstance(value, str) else "",
+            **common,
+        )
+    if tool_name in ("Glob", "Grep"):
+        raw = tool_input.get("path")
+        value = raw if isinstance(raw, str) else cwd
+    if tool_name in ("Read", "Glob", "Grep"):
+        target = _resolved(value, cwd) if isinstance(value, str) else None
+        return Action(
+            kind="file_read",
+            fields={
+                "path": str(target) if target else None,
+                "in_workspace": target is not None and target.is_relative_to(root),
+            },
+            summary=str(target) if target else "",
+            **common,
+        )
+    # Edit, Write
+    if not isinstance(value, str):
+        return Action(kind="file_write", fields={"changes": [], "writable": False}, **common)
+    target = _resolved(value, cwd)
+    change = "update" if tool_name == "Edit" or target.exists() else "add"
+    return Action(
+        kind="file_write",
+        fields={
+            "changes": [
+                {"path": str(target), "change": change, "in_workspace": target.is_relative_to(root)}
+            ],
+            "writable": _is_writable(target, cwd, writable),
+        },
+        summary=str(target),
+        **common,
+    )
+
+
+def builtin_floor() -> list[Rule]:
+    """The backend's floor rule for built-in tools (08 §4): a write outside
+    the writable folders, or in `.git`, is denied whatever the caller's rules
+    say. Other backends' `file_write` actions have no `writable` field, so it
+    never matches them."""
+    return [
+        Rule(
+            id="floor.builtin_write_outside",
+            kind="file_write",
+            where={"writable": Matcher("is_false")},
+            outcome="deny",
+            record=True,
+            reason="write outside the writable folders, or in .git",
+        )
+    ]
 
 
 def _without_structured_output(
@@ -737,7 +848,7 @@ def _direct_policy(ctx: TurnContext, pending_events: list[Event]) -> PolicyGate:
     return PolicyGate(
         broker=ctx.broker,
         backend="claude",
-        floor=floor_tradewind(),
+        floor=[*floor_tradewind(), *(builtin_floor() if ctx.builtin is not None else [])],
         caller=[],
         defaults=[],
         turn=TurnVars(
@@ -758,16 +869,34 @@ def _make_can_use_tool(
     terminate_flag: list[bool],
     stop_reason: list[str | None],
     round_cap: _CallerRoundCap | None = None,
+    builtin: BuiltinTools | None = None,
+    cwd: str | None = None,
 ) -> CanUseTool:
     """The permission bridge: every caller tool call goes through
     `policy.gate` (05 §2.1) as a `caller_tool` action; the broker, when the
     rules say `ask`, gets today's bare tool name and input (05 §1.1).
-    `stop_reason[0]` is set when the gate stops the turn (05 §2.6)."""
+    `stop_reason[0]` is set when the gate stops the turn (05 §2.6).
+
+    With `builtin` (and the session's `cwd`), a built-in tool call goes
+    through the gate as a `shell`, `file_read` or `file_write` action
+    (`claude_builtin_action`); the broker still gets the tool's own name
+    and input. A `SandboxNetworkAccess` request is denied at once: the
+    session's `allowed_domains` are the only hosts."""
 
     async def can_use_tool(
         tool_name: str, tool_input: dict[str, Any], context: ToolPermissionContext
     ) -> PermissionResult:
         input_dict = cast("dict[str, object]", tool_input)
+        if tool_name == _SANDBOX_NETWORK_TOOL:
+            # Before the round cap: this request has no `tool_use_id` in the
+            # stream, so `is_over_cap` would wait for it for ever.
+            reason = f"network host not allowed: {input_dict.get('host')}"
+            pending_events.append(
+                PermissionRequested(
+                    tool_name=tool_name, tool_input=input_dict, verdict="deny", reason=reason
+                )
+            )
+            return PermissionResultDeny(message=reason)
         if tool_name == _STRUCTURED_OUTPUT_TOOL:
             # FR-1.3 / 05 §2.3: the CLI's own structured-output tool is the
             # result tool -- a structural pass-through, never asked.
@@ -789,11 +918,14 @@ def _make_can_use_tool(
             )
         bare_name = _strip_server_prefix(tool_name)
         # Counts toward the round cap like any tool call (checked above).
-        action = (
-            claude_web_search_action(input_dict)
-            if tool_name == _WEB_SEARCH_TOOL
-            else caller_tool_action(bare_name, input_dict, backend="claude")
-        )
+        if tool_name == _WEB_SEARCH_TOOL:
+            action = claude_web_search_action(input_dict)
+        elif builtin is not None and cwd is not None and tool_name in _BUILTIN_TOOL_NAMES:
+            action = claude_builtin_action(
+                tool_name, input_dict, cwd=cwd, writable=builtin.writable
+            )
+        else:
+            action = caller_tool_action(bare_name, input_dict, backend="claude")
         decision = await policy.gate(
             action,
             broker_name=bare_name,
@@ -831,6 +963,49 @@ def _make_can_use_tool(
         return PermissionResultAllow()
 
     return can_use_tool
+
+
+async def _ask_every_call(
+    _hook_input: HookInput, _tool_use_id: str | None, _context: HookContext
+) -> HookJSONOutput:
+    """`PreToolUse` hook for built-in tools: without it the CLI allows a read
+    in the workspace and a read-only command such as `ls` itself, and never
+    calls `can_use_tool` (live check, CLI 2.1.332). "ask" sends each call to
+    the gate."""
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "ask",
+            "permissionDecisionReason": "tradewind gate",
+        }
+    }
+
+
+def _builtin_settings(builtin: BuiltinTools) -> str:
+    """The CLI's `--settings` JSON: a `Read` deny rule for each `deny_read`
+    path, as given and as resolved, for the path and for what is below it.
+    The CLI applies it to the `Read` tool and to the sandboxed shell."""
+    deny: list[str] = []
+    for path in builtin.deny_read:
+        for variant in (str(path), str(path.resolve())):
+            for rule in (f"Read(/{variant})", f"Read(/{variant}/**)"):
+                if rule not in deny:
+                    deny.append(rule)
+    return json.dumps({"permissions": {"deny": deny}})
+
+
+def _builtin_sandbox(builtin: BuiltinTools) -> dict[str, Any]:
+    """The CLI's sandbox for Bash. `failIfUnavailable` makes a sandbox that
+    cannot start fail the command (the CLI default runs it unsandboxed).
+    `allowUnsandboxedCommands` is off, so a `dangerouslyDisableSandbox` call
+    is refused."""
+    return {
+        "enabled": True,
+        "failIfUnavailable": True,
+        "autoAllowBashIfSandboxed": False,
+        "allowUnsandboxedCommands": False,
+        "network": {"allowedDomains": list(builtin.allowed_domains)},
+    }
 
 
 def _isolated_from_options(backend_options: dict[str, Any]) -> bool:
@@ -952,7 +1127,13 @@ class ClaudeBackend(Backend):
             # Tradewind's own tool, gated like any caller tool.
             web_search="gated",
             fetch_url="gated",
+            # 08: the CLI's file and shell tools, Bash in its sandbox, every
+            # call through the gate.
+            supports_builtin_tools=True,
         )
+
+    def floor_rules(self) -> list[Rule]:
+        return builtin_floor()
 
     async def probe_native(self, session: SessionRow) -> bool:
         # REAL probe since Phase 4 (FR-6.1): claude's native store is a
@@ -1037,17 +1218,37 @@ class ClaudeBackend(Backend):
         # `ClaudeSDKClient.set_permission_mode`: "'auto': A model classifier
         # approves or denies each tool call"), which would bypass the gate
         # (task-8 finding, RUNBOOK). Built-ins stay off (`tools=[]`), except `WebSearch` when the
-        # session turns search on (gated in `can_use_tool`).
+        # session turns search on (gated in `can_use_tool`) and the tools of `ctx.builtin`
+        # (08): those run in the CLI's sandbox, and a `PreToolUse` hook makes the CLI ask
+        # `can_use_tool` for each call, also for those it would allow itself (a read in the
+        # workspace, `ls`).
+        builtin = ctx.builtin
+        isolated = self._isolated or builtin is not None
+        auth_overrides = engine_env(self.profile.auth, self.auth_env_vars(), os.environ).overrides
+        hooks = {"PreCompact": [HookMatcher(hooks=[_make_precompact_hook(pending_events)])]}
+        if builtin is not None:
+            hooks["PreToolUse"] = [
+                HookMatcher(matcher="|".join(builtin.tools), hooks=[_ask_every_call])
+            ]
         return ClaudeAgentOptions(
-            tools=[_WEB_SEARCH_TOOL] if ctx.web is not None and ctx.web.search else [],
+            tools=[
+                *(builtin.tools if builtin is not None else []),
+                *([_WEB_SEARCH_TOOL] if ctx.web is not None and ctx.web.search else []),
+            ],
             mcp_servers=cast("dict[str, Any]", _build_mcp_servers(ctx.tools)),
             can_use_tool=_make_can_use_tool(
-                policy, pending_events, terminate_flag, stop_reason, round_cap
+                policy,
+                pending_events,
+                terminate_flag,
+                stop_reason,
+                round_cap,
+                builtin=builtin,
+                cwd=ctx.session.cwd,
             ),
             # 05 §7: `StreamEvent`s feed model activity only (`report_work`);
             # `_drive_client` never maps them to events or the mirror.
             include_partial_messages=True,
-            hooks={"PreCompact": [HookMatcher(hooks=[_make_precompact_hook(pending_events)])]},
+            hooks=cast(Any, hooks),
             system_prompt=cast(Any, system_prompt),
             model=ctx.model_spec.model,
             effort=ctx.model_spec.effort,
@@ -1079,7 +1280,17 @@ class ClaudeBackend(Backend):
             # `session_store` is ever set, the SDK's `_copy_auth_files` reads
             # `opt_env.get(...) or os.environ.get(...)`: "" falls back to the
             # real key and skips the Keychain copy, so that path fails closed.
-            env=engine_env(self.profile.auth, self.auth_env_vars(), os.environ).overrides,
+            # With built-in tools, the caller's variables the session does not
+            # allow are blanked too (the shell would inherit them); the auth
+            # scrub wins over the session's own `env`.
+            env=(
+                auth_overrides
+                if builtin is None
+                else {
+                    **allowlisted_env(builtin.env_allow, builtin.env, os.environ),
+                    **auth_overrides,
+                }
+            ),
             output_format=(
                 {"type": "json_schema", "schema": ctx.output_schema}
                 if ctx.output_schema is not None
@@ -1091,8 +1302,13 @@ class ClaudeBackend(Backend):
             # `--strict-mcp-config` drops every MCP server not passed here
             # (the user's own servers in ~/.claude.json). `None`/False keep the
             # SDK default: all sources load.
-            setting_sources=[] if self._isolated else None,
-            strict_mcp_config=self._isolated,
+            # With built-in tools, isolation is always on: no project setting
+            # may add an allow rule or a hook beside the gate.
+            setting_sources=[] if isolated else None,
+            strict_mcp_config=isolated,
+            add_dirs=[str(path) for path in builtin.writable] if builtin is not None else [],
+            settings=_builtin_settings(builtin) if builtin is not None else None,
+            sandbox=cast(Any, _builtin_sandbox(builtin)) if builtin is not None else None,
         )
 
     async def run(self, ctx: TurnContext) -> AsyncIterator[Event]:
@@ -1102,6 +1318,10 @@ class ClaudeBackend(Backend):
                 'permission_mode="engine_auto" is not supported on the claude backend: '
                 "the SDK's auto mode approves tool calls without can_use_tool"
             )
+        if ctx.builtin is not None and not isinstance(self.profile.auth, SubscriptionAuth):
+            # Before `TurnStarted`: an API key would sit in the shell's
+            # environment, and a command there could read it.
+            raise Unsupported("built-in tools need a subscription profile on the claude backend")
         async for event in self._run_turn(ctx):
             yield event
 

@@ -1,0 +1,86 @@
+# Component: Built-in tools (Claude backend)
+
+Status: shipped (see ADR-0007). Its first caller is Meridian, which runs a coding agent in a clone
+of a repo. It builds on turn governance (`05`): the action kinds `shell`, `file_read` and
+`file_write` (§2.1), the rules (§2.2) and the broker contract (§1.1).
+
+## Purpose
+
+A session turns on the Claude Code engine's own file and shell tools (`Read`, `Edit`, `Write`,
+`Glob`, `Grep`, `Bash`) inside the engine's Bash sandbox, and every call goes through Tradewind's
+policy gate. Without the setting, Claude has no built-in tool, as before.
+
+## The setting
+
+`SessionOptions.builtin = BuiltinTools(...)`, stored in the session snapshot, so a bare `resume`
+keeps it.
+
+| Field | Meaning |
+|---|---|
+| `tools` | One or more of the six names, each once. |
+| `writable` | Absolute folders that Bash and the file tools may write, besides the session `cwd`. |
+| `deny_read` | Absolute files or folders that `Read`, `Grep`, `Glob` and a sandboxed shell cannot read. |
+| `allowed_domains` | The hosts that the sandbox may reach. |
+| `env_allow` | Names (a trailing `*` is a prefix) of the caller's variables the engine keeps. Every other variable of the process is passed as `""`. |
+| `env` | Values set on top. They are stored in the snapshot, so never put a secret here. |
+
+The runner refuses the setting on a backend without `Capabilities.supports_builtin_tools`, and
+without a `cwd`. The Claude backend also refuses it on a profile that is not a subscription
+profile (`Unsupported`, before `TurnStarted`): an API key would be in the shell's environment.
+The caller must keep what the engine needs to start in `env_allow` (for example `PATH`, `HOME`).
+
+## What the backend sets
+
+- `tools`: the named tools (and `WebSearch` when web search is on).
+- `sandbox`: `enabled`, `failIfUnavailable`, `autoAllowBashIfSandboxed: false`,
+  `allowUnsandboxedCommands: false`, `network.allowedDomains`. `failIfUnavailable` is needed:
+  its CLI default is false, and then a command runs unsandboxed when the sandbox cannot start.
+- `add_dirs`: `writable`. The sandbox lets Bash write the `cwd` and these folders only (not
+  `.git/hooks`, and not with `dangerouslyDisableSandbox`).
+- `settings`: a `Read(//path)` and `Read(//path/**)` deny rule for each `deny_read` path, as given
+  and as resolved. The CLI applies them to `Read` and to a sandboxed `python3 open(...)`.
+- A `PreToolUse` hook, matcher `Read|Bash` for those two tools, that returns `ask`. Without it the
+  CLI does not call `can_use_tool` for a read in the workspace or a read-only command such as `ls`.
+- Isolation always on: `setting_sources=[]`, `strict_mcp_config=True`.
+- `env`: `allowlisted_env(env_allow, env, os.environ)`; the auth scrub (06 §4) is applied last.
+- A `SandboxNetworkAccess` request (a host not in `allowed_domains`) is denied at once with a
+  recorded `PermissionRequested`, before the round cap. It is not a call of the model, so the
+  stream never shows its id, and the cap would wait for it for ever. The broker is not asked.
+
+## Action mapping
+
+`claude_builtin_action(tool_name, tool_input, *, cwd, writable)`. `sandboxed` is True, because
+`allowUnsandboxedCommands` is false. `path` is absolute, resolved against the session `cwd` (not
+the process's), symlinks followed; a file that does not exist yet resolves through its existing
+parent folders.
+
+| Tool | kind | fields | critical field |
+|---|---|---|---|
+| `Bash` | `shell` | `command`, `cwd`, `sandboxed: True`, `interactive: False` | `command` |
+| `Read` | `file_read` | `path`, `in_workspace` | `file_path` |
+| `Glob`, `Grep` | `file_read` | `path` (the input's, else the `cwd`), `in_workspace` | none |
+| `Edit`, `Write` | `file_write` | `changes: [{path, change, in_workspace}]`, `writable` | `file_path` |
+
+`change` is `update` for `Edit`, and for `Write` when the file exists, else `add`. `writable` is
+true when the resolved path is in the `cwd` or a `writable` folder and no part below that folder is
+`.git` in any letter case. The broker still gets the tool's own name and input (05 §1.1).
+
+## Floor
+
+`floor.builtin_write_outside` (`builtin_floor()`, from `floor_rules()`): kind `file_write`,
+`writable` is false: deny, recorded, reason "write outside the writable folders, or in .git".
+`Edit` and `Write` do not run in the sandbox, so this rule is the only stop for them. `.git` is
+closed because the caller's own git would later run a hook or config written there, outside the
+sandbox. Other backends' `file_write` actions have no `writable` field, so the rule never matches
+them. A caller rule can deny more (for example `shell` with a `command` regex `\bgit\s+push\b`).
+
+## Known limits
+
+- Reads are a deny list, not an allow list: Bash can read what `deny_read` does not name.
+- Only the engine's Bash is sandboxed. The engine's own process, and `Edit` and `Write`, are not.
+- With the sandbox unavailable, the turn fails (`failIfUnavailable`); it never runs unsandboxed.
+
+## Live check
+
+`tests/safety/test_claude_safety.py::test_builtin_tools_stay_in_the_sandbox` (on demand,
+`TRADEWIND_RUN_SAFETY=1`): one Haiku turn that shows each point above on the real CLI.
