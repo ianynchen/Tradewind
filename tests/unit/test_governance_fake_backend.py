@@ -43,6 +43,7 @@ from tradewind.domain.events import (
 )
 from tradewind.domain.models import (
     ApiKeyAuth,
+    BuiltinTools,
     ModelSpec,
     Profile,
     SessionOptions,
@@ -447,6 +448,41 @@ async def test_a_bare_resume_keeps_the_stored_workspace(tmp_path: Path) -> None:
     await resumed.run("go")
 
     assert fake.decisions == [("file_read", "deny")]
+
+
+# --- built-in tools ---------------------------------------------------------
+
+_BUILTIN = BuiltinTools(tools=("Read", "Bash"), allowed_domains=("example.com",))
+
+
+async def test_builtin_tools_need_the_capability(tmp_path: Path) -> None:
+    tw, fake = _tradewind(tmp_path, [Say("ok")])
+    session = await tw.create(_ID, SessionOptions(cwd=tmp_path, builtin=_BUILTIN))
+
+    with pytest.raises(Unsupported, match="built-in tools are not offered on backend"):
+        await session.run("go")
+
+    assert fake.calls == []
+
+
+async def test_builtin_tools_need_a_cwd(tmp_path: Path) -> None:
+    tw, fake = _tradewind(tmp_path, [Say("ok")], builtin_tools=True)
+    session = await tw.create(_ID, SessionOptions(builtin=_BUILTIN))
+
+    with pytest.raises(ConfigError, match="built-in tools need a cwd"):
+        await session.run("go")
+
+    assert fake.calls == []
+
+
+async def test_builtin_tools_reach_the_context_after_a_bare_resume(tmp_path: Path) -> None:
+    tw, fake = _tradewind(tmp_path, [Say("ok")], builtin_tools=True)
+    await tw.create(_ID, SessionOptions(cwd=tmp_path, builtin=_BUILTIN))
+
+    resumed = await tw.resume(_ID)
+    await resumed.run("go")
+
+    assert fake.contexts[-1].builtin == _BUILTIN
 
 
 # --- process report (05 §3.4) -----------------------------------------------

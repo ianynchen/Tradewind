@@ -14,6 +14,7 @@ from tradewind.application.workspace_scan import CustomizationPattern
 from tradewind.domain.events import Event
 from tradewind.domain.models import (
     BackendName,
+    BuiltinTools,
     Capabilities,
     ModelSpec,
     NormalizedMessage,
@@ -381,6 +382,8 @@ class TurnContext:
     # the floor; None when web access is not set. Adapters read it to wire
     # their search and fetch.
     web: WebAccess | None = None
+    # The session's stored built-in tools setting; None when not set.
+    builtin: BuiltinTools | None = None
     # The process report (05 §3.4), for a backend that spawns an engine
     # process: it calls `engine_started(pid)` once the engine is spawned
     # and `engine_closing()` just before it closes the engine, so the

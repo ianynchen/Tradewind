@@ -35,7 +35,7 @@ from tradewind.application.workspace_scan import (
     CustomizationScan,
     FoundFile,
 )
-from tradewind.domain.models import CustomizationDecision, Profile, WebAccess, WebMode
+from tradewind.domain.models import BuiltinTools, CustomizationDecision, Profile, WebAccess, WebMode
 
 __version__ = _version("tradewind")  # the installed version, from the git tag at build time
 
@@ -71,6 +71,7 @@ _client._set_backend_factories(
 )
 
 __all__ = [
+    "BuiltinTools",
     "CustomizationDecision",
     "CustomizationPattern",
     "CustomizationScan",

@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the release notes are generated from the PRs merged since the previous tag.
 
 ### Added
+- `SessionOptions.builtin` (`BuiltinTools`): a session setting for the engine's own file and shell
+  tools in a sandbox. It is stored with the session, so a bare `resume` keeps it. The runner refuses
+  it on a backend without `Capabilities.supports_builtin_tools` and without a `cwd`. No backend
+  offers it yet.
 - The Claude backend passes `ModelSpec.effort` to the SDK (`ClaudeAgentOptions.effort`); before,
   the setting was ignored and every Claude session ran at the SDK's default effort. `EffortLevel`
   also takes `"max"`, the SDK's highest level; the Codex backend, whose highest level is `"xhigh"`,

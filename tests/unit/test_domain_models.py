@@ -9,6 +9,7 @@ This is I-2: secrets never land in the store.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -16,11 +17,13 @@ import pytest
 from pydantic import ValidationError
 
 from tradewind.domain.models import (
+    BuiltinTools,
     Capabilities,
     McpServerDef,
     SessionOptions,
     Tool,
     WebAccess,
+    builtin_from_snapshot,
     engine_compaction_record,
     web_from_snapshot,
 )
@@ -267,3 +270,37 @@ def test_web_access_observed_round_trips() -> None:
     snap = SessionOptions(web=web).snapshot()
     assert snap["web"] == {"search": True, "fetch": True, "observed": True}
     assert web_from_snapshot(snap) == web
+
+
+# --- built-in tools setting ---
+
+
+def test_builtin_tools_round_trip_through_the_snapshot() -> None:
+    original = BuiltinTools(
+        tools=("Read", "Bash"),
+        writable=(Path("/work/extra"),),
+        deny_read=(Path("/work/secret.txt"),),
+        allowed_domains=("example.com",),
+        env_allow=("PATH", "LC_*"),
+        env={"MODE": "ci"},
+    )
+    snap = SessionOptions(builtin=original).snapshot()
+
+    assert builtin_from_snapshot(json.loads(json.dumps(snap))) == original
+    assert builtin_from_snapshot({"tools": []}) is None
+    assert SessionOptions().snapshot()["builtin"] is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"tools": ()},
+        {"tools": ("Read", "Read")},
+        {"tools": ("WebFetch",)},
+        {"tools": ("Read",), "writable": (Path("rel/dir"),)},
+        {"tools": ("Read",), "deny_read": (Path("rel/file"),)},
+    ],
+)
+def test_builtin_tools_refuse_a_bad_setting(bad: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        BuiltinTools(**bad)

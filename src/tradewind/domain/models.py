@@ -120,6 +120,9 @@ class Capabilities(BaseModel):
     # (07-web-access §2).
     web_search: WebMode | None = None
     fetch_url: WebMode | None = None
+    # Whether the backend can run the engine's own file and shell tools inside
+    # a sandbox for a session that sets `SessionOptions.builtin`.
+    supports_builtin_tools: bool = False
 
 
 class ModelCostTier(BaseModel):
@@ -332,6 +335,46 @@ def web_from_snapshot(snapshot: dict[str, Any]) -> WebAccess | None:
     return WebAccess(**web) if web is not None else None
 
 
+BuiltinToolName = Literal["Read", "Edit", "Write", "Glob", "Grep", "Bash"]
+
+
+class BuiltinTools(BaseModel):
+    """The session's setting for the engine's own file and shell tools, which
+    run in a sandbox. `env` is stored in the snapshot, so it is never a
+    secret; `env_allow` names are kept, and a trailing `*` makes a prefix."""
+
+    model_config = ConfigDict(frozen=True)
+
+    tools: tuple[BuiltinToolName, ...]
+    writable: tuple[Path, ...] = ()
+    deny_read: tuple[Path, ...] = ()
+    allowed_domains: tuple[str, ...] = ()
+    env_allow: tuple[str, ...] = ()
+    env: dict[str, str] = {}
+
+    @field_validator("tools")
+    @classmethod
+    def _tools_one_or_more_unique(cls, tools: tuple[str, ...]) -> tuple[str, ...]:
+        if not tools or len(set(tools)) != len(tools):
+            raise ValueError("tools needs at least one tool, each named once")
+        return tools
+
+    @field_validator("writable", "deny_read")
+    @classmethod
+    def _paths_absolute(cls, paths: tuple[Path, ...]) -> tuple[Path, ...]:
+        for path in paths:
+            if not path.is_absolute():
+                raise ValueError(f"path must be absolute: {path}")
+        return paths
+
+
+def builtin_from_snapshot(snapshot: dict[str, Any]) -> BuiltinTools | None:
+    """The built-in tools setting of a stored snapshot; a session stored
+    before the setting existed has no key and so no built-in tools."""
+    builtin = snapshot.get("builtin")
+    return BuiltinTools(**builtin) if builtin is not None else None
+
+
 class SessionOptions(BaseModel):
     """Declarative parts snapshot into `options_json` (I-2); `tools`,
     `permission_broker` and `on_preflight` carry live objects re-supplied
@@ -355,6 +398,7 @@ class SessionOptions(BaseModel):
     permission_mode: Mode | None = None
     policy_rules: list[Rule] = []
     web: WebAccess | None = None
+    builtin: BuiltinTools | None = None
 
     @field_validator("policy_rules", mode="before")
     @classmethod
@@ -403,6 +447,7 @@ class SessionOptions(BaseModel):
             "permission_mode": self.permission_mode,
             "policy_rules": [rule.to_dict() for rule in self.policy_rules],
             "web": self.web.model_dump() if self.web is not None else None,
+            "builtin": self.builtin.model_dump(mode="json") if self.builtin is not None else None,
             "has_unrefed_secrets": has_unrefed_secrets,
         }
 
