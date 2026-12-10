@@ -238,18 +238,34 @@ _BUILTIN_TOOL_NAMES = frozenset({"Read", "Edit", "Write", "Glob", "Grep", "Bash"
 _SANDBOX_NETWORK_TOOL = "SandboxNetworkAccess"
 
 
-def _resolved(path: str | Path, cwd: str) -> Path:
-    """`path` made absolute against the session's `cwd` (never the process's)
-    with symlinks followed; a part that does not exist yet stays as written
-    below its existing parent folders."""
-    return (Path(cwd) / path).resolve()
+def _resolved(path: str | Path, cwd: str, home: str | None = None) -> Path:
+    """`path` made absolute the way the CLI does (live check, CLI 2.1.332):
+    white space trimmed, `~` and `~/` expanded with the engine's `home`
+    (else the process's), a relative path joined to the session's `cwd`
+    (never the process's). Symlinks are followed; a part that does not
+    exist yet stays as written below its existing parent folders."""
+    text = str(path).strip()
+    if text == "~" or text.startswith("~/"):
+        text = (home or os.path.expanduser("~")) + text[1:]
+    return (Path(cwd) / text).resolve()
 
 
-def _is_writable(target: Path, cwd: str, writable: Sequence[Path]) -> bool:
+def _glob_folder(pattern: str, search: str) -> str:
+    """The folder a `Glob` searches. The CLI takes it from an absolute
+    pattern and ignores `path` then; a `~` pattern is not expanded and a
+    `..` pattern matches nothing outside (live check), but the fixed part
+    of a relative pattern is still resolved from the search folder, the
+    narrower answer. The fixed part is what stands before the first wildcard."""
+    wild = next((i for i, c in enumerate(pattern) if c in "*?[{"), None)
+    fixed = pattern if wild is None else pattern[: pattern.rfind("/", 0, wild) + 1]
+    return fixed or search if pattern.strip().startswith("/") else str(Path(search) / fixed)
+
+
+def _is_writable(target: Path, cwd: str, writable: Sequence[Path], home: str | None = None) -> bool:
     """Whether `target` (resolved) is in the `cwd` or a writable folder, with
     no `.git` (any letter case) below that folder: the caller's own git would
     later run a hook or config written there, outside the sandbox."""
-    for root in (_resolved(cwd, cwd), *(_resolved(w, cwd) for w in writable)):
+    for root in (_resolved(cwd, cwd, home), *(_resolved(w, cwd, home) for w in writable)):
         if target.is_relative_to(root) and all(
             part.lower() != ".git" for part in target.relative_to(root).parts
         ):
@@ -258,16 +274,22 @@ def _is_writable(target: Path, cwd: str, writable: Sequence[Path]) -> bool:
 
 
 def claude_builtin_action(
-    tool_name: str, tool_input: dict[str, object], *, cwd: str, writable: Sequence[Path]
+    tool_name: str,
+    tool_input: dict[str, object],
+    *,
+    cwd: str,
+    writable: Sequence[Path],
+    home: str | None = None,
 ) -> Action:
     """The `Action` for a built-in tool call (08 §3). `path` fields are
     absolute and resolved against `cwd`; `in_workspace` and `writable` are
     security fields, decided on the resolved path. `sandboxed` is True
-    because the sandbox is set not to allow unsandboxed commands."""
+    because the sandbox is set not to allow unsandboxed commands. `home` is
+    the engine's HOME for `~` (else the process's)."""
     critical = "command" if tool_name == "Bash" else "file_path"
     value = tool_input.get(critical)
     missing = tool_name not in ("Glob", "Grep") and not isinstance(value, str)
-    root = _resolved(cwd, cwd)
+    root = _resolved(cwd, cwd, home)
     common: dict[str, Any] = {
         "backend": "claude",
         "native_name": tool_name,
@@ -284,8 +306,11 @@ def claude_builtin_action(
     if tool_name in ("Glob", "Grep"):
         raw = tool_input.get("path")
         value = raw if isinstance(raw, str) else cwd
+        pattern = tool_input.get("pattern")
+        if tool_name == "Glob" and isinstance(pattern, str):
+            value = _glob_folder(pattern, str(_resolved(value, cwd, home)))
     if tool_name in ("Read", "Glob", "Grep"):
-        target = _resolved(value, cwd) if isinstance(value, str) else None
+        target = _resolved(value, cwd, home) if isinstance(value, str) else None
         return Action(
             kind="file_read",
             fields={
@@ -298,7 +323,7 @@ def claude_builtin_action(
     # Edit, Write
     if not isinstance(value, str):
         return Action(kind="file_write", fields={"changes": [], "writable": False}, **common)
-    target = _resolved(value, cwd)
+    target = _resolved(value, cwd, home)
     change = "update" if tool_name == "Edit" or target.exists() else "add"
     return Action(
         kind="file_write",
@@ -306,7 +331,7 @@ def claude_builtin_action(
             "changes": [
                 {"path": str(target), "change": change, "in_workspace": target.is_relative_to(root)}
             ],
-            "writable": _is_writable(target, cwd, writable),
+            "writable": _is_writable(target, cwd, writable, home),
         },
         summary=str(target),
         **common,
@@ -922,7 +947,11 @@ def _make_can_use_tool(
             action = claude_web_search_action(input_dict)
         elif builtin is not None and cwd is not None and tool_name in _BUILTIN_TOOL_NAMES:
             action = claude_builtin_action(
-                tool_name, input_dict, cwd=cwd, writable=builtin.writable
+                tool_name,
+                input_dict,
+                cwd=cwd,
+                writable=builtin.writable,
+                home=builtin.env.get("HOME"),
             )
         else:
             action = caller_tool_action(bare_name, input_dict, backend="claude")
@@ -1289,6 +1318,7 @@ class ClaudeBackend(Backend):
                 else {
                     **allowlisted_env(builtin.env_allow, builtin.env, os.environ),
                     **auth_overrides,
+                    **{n: "" for n in builtin.env if n in self.auth_env_vars()},
                 }
             ),
             output_format=(

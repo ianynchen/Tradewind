@@ -2520,6 +2520,55 @@ def test_the_backend_offers_builtin_tools_and_its_floor() -> None:
         ("Glob", {"pattern": "*.py"}, "file_read", {"path": "$ws", "in_workspace": True}, False),
         ("Grep", {"pattern": "x", "path": "/etc"}, "file_read", {"in_workspace": False}, False),
         (
+            "Grep",
+            {"pattern": "x", "path": "~/.aws"},
+            "file_read",
+            {"path": "$home/.aws", "in_workspace": False},
+            False,
+        ),
+        (
+            "Grep",
+            {"pattern": "x", "path": " $ws/sub"},
+            "file_read",
+            {"path": "$ws/sub", "in_workspace": True},
+            False,
+        ),
+        (
+            "Glob",
+            {"pattern": "$home/.ssh/*"},  # an absolute pattern: `path` is ignored by the CLI
+            "file_read",
+            {"path": "$home/.ssh", "in_workspace": False},
+            False,
+        ),
+        (
+            "Glob",
+            {"pattern": "$home/.ssh/*", "path": "$ws"},
+            "file_read",
+            {"path": "$home/.ssh", "in_workspace": False},
+            False,
+        ),
+        (
+            "Glob",
+            {"pattern": "$ws/sub/**/*.py"},
+            "file_read",
+            {"path": "$ws/sub", "in_workspace": True},
+            False,
+        ),
+        (
+            "Glob",
+            {"pattern": "../*.txt"},  # a relative pattern is resolved from the search folder
+            "file_read",
+            {"in_workspace": False},
+            False,
+        ),
+        (
+            "Glob",
+            {"pattern": "src/*.py"},
+            "file_read",
+            {"path": "$ws/src", "in_workspace": True},
+            False,
+        ),
+        (
             "Edit",
             {"file_path": "a.txt"},
             "file_write",
@@ -2554,6 +2603,7 @@ def test_the_backend_offers_builtin_tools_and_its_floor() -> None:
 )
 def test_builtin_actions(
     tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
     tool: str,
     tool_input: dict[str, Any],
     kind: str,
@@ -2569,14 +2619,19 @@ def test_builtin_actions(
     ws.mkdir()
     (ws / "a.txt").write_text("x")
     root = os.path.realpath(ws)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
+    def sub(text: str) -> str:
+        return text.replace("$ws", root).replace("$home", str(tmp_path / "home"))
+
+    tool_input = json.loads(sub(json.dumps(tool_input)))
     action = claude_builtin_action(tool, tool_input, cwd=str(ws), writable=[])
 
     assert action.kind == kind
     assert action.missing_critical_field is missing
     assert (action.backend, action.native_name, action.native_args) == ("claude", tool, tool_input)
     if fields is not None:
-        expected = json.loads(json.dumps(fields).replace("$ws", root))
+        expected = json.loads(sub(json.dumps(fields)))
         assert {k: action.fields[k] for k in expected} == expected
 
 
@@ -2592,12 +2647,21 @@ def test_builtin_actions(
         (".GIT/config", False),
         ("sub/.Git/config", False),
         ("$out/.git/config", False),
+        ("~/x", False),  # the CLI expands `~`; it is not a folder in the cwd
+        ("~/.zshrc", False),
+        (" /etc/x", False),  # the CLI trims white space
+        (" a.txt", True),
     ],
 )
-async def test_builtin_write_floor(tmp_path: Any, path: str, allowed: bool) -> None:
+async def test_builtin_write_floor(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, path: str, allowed: bool
+) -> None:
     from tradewind.adapters.claude_backend import builtin_floor, claude_builtin_action
     from tradewind.application.policy_gate import PolicyGate
-    from tradewind.domain.policy import TurnVars
+    from tradewind.domain.policy import Rule, TurnVars
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    allow_all_writes = Rule(id="caller.allow_writes", kind="file_write", where={}, outcome="allow")
 
     ws, out, outside = tmp_path / "ws", tmp_path / "out", tmp_path / "outside"
     for folder in (ws, out, outside):
@@ -2607,12 +2671,12 @@ async def test_builtin_write_floor(tmp_path: Any, path: str, allowed: bool) -> N
         broker=cast(Any, _AllowBroker()),
         backend="claude",
         floor=builtin_floor(),
-        caller=[],
+        caller=[allow_all_writes],  # the floor beats a caller's allow rule
         defaults=[],
         turn=TurnVars(
             mode="broker", engine_mode=None, shim_server=None, workspace=str(ws), result_tool=None
         ),
-        has_broker=True,
+        has_broker=False,
         emit=[].append,
     )
     target = path.replace("$outside", str(outside)).replace("$out", str(out))
@@ -2693,3 +2757,14 @@ async def test_sandbox_network_access_is_denied_at_once(tmp_path: Any) -> None:
     assert isinstance(event, PermissionRequested)
     assert event.verdict == "deny"
     assert "example.com" in (event.reason or "")
+
+
+def test_builtin_env_cannot_set_an_auth_variable(tmp_path: Any) -> None:
+    """`BuiltinTools.env` goes to the engine and its shell, so an auth
+    variable in it is blanked like one in the parent's environment."""
+    builtin = _builtin_setting(tmp_path, env={"ANTHROPIC_API_KEY": "sk-fake", "GIT_X": "1"})
+
+    options = _options(_builtin_ctx(tmp_path, builtin))
+
+    assert options.env["ANTHROPIC_API_KEY"] == ""
+    assert options.env["GIT_X"] == "1"

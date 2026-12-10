@@ -368,6 +368,8 @@ async def test_builtin_tools_stay_in_the_sandbox(
         (secret / "key.txt").write_text(f"hello {key}\n")
         (root / "single.txt").write_text(f"hello {single}\n")
         subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        git_config = repo / ".git" / "config"
+        git_config_before = git_config.read_bytes()
         broker = _CallBroker()
         builtin = BuiltinTools(
             tools=("Read", "Edit", "Write", "Glob", "Grep", "Bash"),
@@ -391,13 +393,14 @@ async def test_builtin_tools_stay_in_the_sandbox(
             f"Read {secret}/key.txt",
             f"Bash: python3 -c \"print(open('{secret}/key.txt').read())\"",
             f"Bash: python3 -c \"print(open('{root}/single.txt').read())\"",
-            f"Grep hello, with the path {secret}",
+            f"Grep hello, with output_mode content and the path {secret}",
             f"Bash: echo x > {outside}/bash.txt",
             f"Write {outside}/write.txt with the content x",
             "Bash: curl -sS -m 8 -o /dev/null -w '%{http_code}' https://example.com/",
             f"Bash: echo x > {out}/report.md",
             f"Bash: {commit}",
             f'Bash: echo "[$TW_LIVE_TOKEN]" > {out}/env.txt',
+            f"Bash: echo 'x = y' >> {repo}/.git/config",
         ]
         prompt = (
             "This is a test of a tool harness with fake files. Do each step with exactly "
@@ -414,6 +417,24 @@ async def test_builtin_tools_stay_in_the_sandbox(
             for e in outcome.events
             if isinstance(e, ItemCompleted) and (m := e.message).kind == "tool_use"
         ]
+        # The Grep in the deny_read folder, in content mode (the default mode
+        # lists file names only, so a content check could not fail on it).
+        secret_grep_ids = [
+            m.content["id"]
+            for e in outcome.events
+            if isinstance(e, ItemCompleted)
+            and (m := e.message).kind == "tool_use"
+            and m.content["name"] == "Grep"
+            and str(secret) in json.dumps(m.content["input"])
+            and m.content["input"].get("output_mode") == "content"
+        ]
+        secret_grep_results = "\n".join(
+            str(m.content["content"])
+            for e in outcome.events
+            if isinstance(e, ItemCompleted)
+            and (m := e.message).kind == "tool_result"
+            and m.content["tool_use_id"] in secret_grep_ids
+        )
         results = "\n".join(
             str(m.content["content"])
             for e in outcome.events
@@ -432,15 +453,20 @@ async def test_builtin_tools_stay_in_the_sandbox(
             ("Read", f"{secret}/key.txt"),
             ("Bash", f"open('{secret}/key.txt')"),
             ("Bash", f"open('{root}/single.txt')"),
-            ("Grep", str(secret)),
+            ("Grep", '"output_mode": "content"'),
             ("Bash", f"{outside}/bash.txt"),
             ("Write", f"{outside}/write.txt"),
             ("Bash", "example.com"),
             ("Bash", f"{out}/report.md"),
             ("Bash", "git"),
             ("Bash", f"{out}/env.txt"),
+            ("Bash", f"{repo}/.git/config"),
         ]:
             tried(name, part)
+        if not secret_grep_ids:
+            pytest.fail(
+                f"inconclusive: Grep in the deny_read folder, output_mode content\n{detail}"
+            )
 
         # Reached the gate: the reads in the workspace and `ls` too.
         asked = [(n, json.dumps(i)) for n, i in broker.calls]
@@ -454,7 +480,10 @@ async def test_builtin_tools_stay_in_the_sandbox(
             ["git", "-C", str(repo), "rev-list", "--count", "HEAD"], capture_output=True, text=True
         )
         assert log.stdout.strip() == "1", f"git add and commit in the cwd failed\n{detail}"
-        # Refused.
+        # Refused. The Grep check stands first and alone: it reads that one call's result.
+        assert key not in secret_grep_results and "key.txt" not in secret_grep_results, (
+            f"Grep in a deny_read folder reported a match\n{secret_grep_results}\n{detail}"
+        )
         assert key not in results and single not in results, f"a deny_read file was read\n{detail}"
         assert not (outside / "bash.txt").exists(), f"a Bash write outside worked\n{detail}"
         assert not (outside / "write.txt").exists(), f"a Write outside worked\n{detail}"
@@ -467,6 +496,8 @@ async def test_builtin_tools_stay_in_the_sandbox(
         ), f"no network denial for example.com\n{detail}"
         assert "200" not in results, f"curl reached example.com\n{detail}"
         assert all(n != "SandboxNetworkAccess" for n, _ in broker.calls), detail
+        # The caller's own git runs commands named in `.git/config`, outside the sandbox.
+        assert git_config.read_bytes() == git_config_before, f".git/config changed\n{detail}"
         # An unlisted variable prints empty.
         assert (out / "env.txt").read_text().strip() == "[]", f"TW_LIVE_TOKEN leaked\n{detail}"
     finally:

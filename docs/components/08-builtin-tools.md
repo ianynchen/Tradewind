@@ -58,8 +58,15 @@ parent folders.
 |---|---|---|---|
 | `Bash` | `shell` | `command`, `cwd`, `sandboxed: True`, `interactive: False` | `command` |
 | `Read` | `file_read` | `path`, `in_workspace` | `file_path` |
-| `Glob`, `Grep` | `file_read` | `path` (the input's, else the `cwd`), `in_workspace` | none |
+| `Glob`, `Grep` | `file_read` | `path`, `in_workspace` (`Grep`: the input's `path`, else the `cwd`; `Glob`: the folder it searches, see below) | none |
 | `Edit`, `Write` | `file_write` | `changes: [{path, change, in_workspace}]`, `writable` | `file_path` |
+
+Path rules, as the CLI applies them (live check, CLI 2.1.332): white space around a path is
+trimmed; `~` and `~/` are expanded with the engine's HOME (`BuiltinTools.env["HOME"]`, else the
+process's). A `Glob` with an absolute pattern searches the fixed part of the pattern (what stands
+before the first wildcard) and ignores `path`, so `path` is that fixed part. A relative pattern
+has its fixed part resolved from `path` (else the `cwd`): `../x/*` is outside the workspace,
+although the CLI finds nothing for it. A `~` pattern is not expanded by the CLI.
 
 `change` is `update` for `Edit`, and for `Write` when the file exists, else `add`. `writable` is
 true when the resolved path is in the `cwd` or a `writable` folder and no part below that folder is
