@@ -29,8 +29,8 @@ sandbox runs unsandboxed when it cannot start, unless `failIfUnavailable` is set
    sandbox (`failIfUnavailable`, no unsandboxed commands, `allowedDomains`), `add_dirs` for the
    writable folders, `Read` deny rules for `deny_read`, always-on isolation, and an env allowlist.
    An API-key profile is refused: the key would be in the shell's environment.
-3. **Every call through the gate**, with a `PreToolUse` hook that returns `ask` for `Read` and
-   `Bash`, and an action mapping to `shell`, `file_read` and `file_write`.
+3. **Every call through the gate**, with a `PreToolUse` hook that returns `ask` for each named
+   tool, and an action mapping to `shell`, `file_read` and `file_write`.
 4. **A backend floor rule** `floor.builtin_write_outside`: a write outside the writable folders, or
    in `.git`, is denied, because `Edit` and `Write` are not sandboxed and git would run a hook
    later outside the sandbox. Paths are resolved (symlinks followed) against the session `cwd`.
@@ -46,5 +46,7 @@ cannot express one for the sandbox's reads).
 - Reads are a deny list: Bash can read what `deny_read` does not name. A caller that needs more
   adds a rule on `shell`.
 - The engine's own process is not sandboxed, only its Bash.
-- The CLI's behaviour is pinned by one live test, so an engine upgrade that changes it fails there.
+- One live test pins the CLI behaviour that it tries (see 08, Live check). `.git/hooks` and
+  `dangerouslyDisableSandbox` were checked by hand on 2026-12-09; an unavailable sandbox was not
+  tried.
 - Other backends can offer the setting later with their own mapping; none does today.

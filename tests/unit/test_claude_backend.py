@@ -2768,3 +2768,38 @@ def test_builtin_env_cannot_set_an_auth_variable(tmp_path: Any) -> None:
 
     assert options.env["ANTHROPIC_API_KEY"] == ""
     assert options.env["GIT_X"] == "1"
+
+
+@pytest.mark.parametrize("scope", ["no_setting", "no_cwd"])
+async def test_a_builtin_tool_name_never_becomes_a_caller_tool(tmp_path: Any, scope: str) -> None:
+    """A caller tool arrives as `mcp__tradewind__<name>`, so a bare built-in
+    name without the setting or a cwd is denied, not mapped to `caller_tool`
+    (where the floor's `writable` rule would never match)."""
+    from claude_agent_sdk import PermissionResultDeny, ToolPermissionContext
+
+    from tradewind.adapters.claude_backend import _make_can_use_tool
+
+    asked: list[str] = []
+
+    class _Broker:
+        async def decide(self, tool_name: str, _tool_input: dict[str, object]) -> Verdict:
+            asked.append(tool_name)
+            return "allow"
+
+    pending: list[Any] = []
+    can_use_tool = _make_can_use_tool(
+        _policy(_Broker()),
+        pending,
+        [False],
+        [None],
+        builtin=_builtin_setting(tmp_path) if scope == "no_cwd" else None,
+        cwd=None,
+    )
+
+    result = await can_use_tool(
+        "Write", {"file_path": "/etc/x"}, ToolPermissionContext(tool_use_id="t1")
+    )
+
+    assert isinstance(result, PermissionResultDeny)
+    assert asked == []
+    assert [e.verdict for e in pending if isinstance(e, PermissionRequested)] == ["deny"]

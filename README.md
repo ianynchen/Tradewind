@@ -444,7 +444,10 @@ discarded at exit.
 - **claude** — runs the real Claude Code engine; your `system_prompt` is *appended* to the
   Claude Code preset persona, not a replacement. Sessions land in `~/.claude/projects/…` and
   can be resumed from the CLI: `claude --resume <native id>` (the native id is on the session
-  row). Built-in CLI dev tools are disabled; only tools you register exist. CLI-added turns are
+  row). Built-in CLI dev tools are disabled; only tools you register exist, unless the session
+  sets `SessionOptions.builtin` (`BuiltinTools`): then the named file and shell tools run in the
+  engine's Bash sandbox and every call goes through the policy gate (subscription profile only;
+  `docs/components/08-builtin-tools.md`, ADR-0007). CLI-added turns are
   reconciled back into the mirror on next contact.
 - **codex** — threads land in `~/.codex/sessions/…`; `codex resume <thread id>` works.
   Reasoning `effort` from the tier's `ModelSpec` is honored; `output_schema` (structured
@@ -475,6 +478,7 @@ emulates silently — an unsupported call raises `Unsupported`.
 | `supports_engine_auto` | no | no (the SDK's auto mode bypasses `can_use_tool`) | yes (Codex's auto-reviewer, workspace-write sandbox) | no |
 | `web_search` | None | gated | observed | None |
 | `fetch_url` | gated | gated | gated | None |
+| `supports_builtin_tools` | no | yes (sandboxed Bash, gated) | no | no |
 
 Engine-auto strength differs by engine: on Codex the engine's own auto review decides its tools
 inside its sandbox; elsewhere `permission_mode="engine_auto"` raises `Unsupported`.
@@ -513,7 +517,7 @@ One set of mechanisms holds on every backend that declares the flag (design:
   (unverified).
 
 Known limits: the
-`in_workspace` field of a file action is lexical (no symlink resolution); `cursor` supports
+`in_workspace` field of a Codex file action is lexical (no symlink resolution; the Claude built-in tools resolve symlinks); `cursor` supports
 none of this, and `policy_rules` or `permission_mode` raise `Unsupported` there. On Codex,
 observe sees only completed commands that had no approval request, so write narrow `shell` /
 `file_write` rules.

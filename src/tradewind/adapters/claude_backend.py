@@ -281,7 +281,7 @@ def claude_builtin_action(
     writable: Sequence[Path],
     home: str | None = None,
 ) -> Action:
-    """The `Action` for a built-in tool call (08 §3). `path` fields are
+    """The `Action` for a built-in tool call (08, Action mapping). `path` fields are
     absolute and resolved against `cwd`; `in_workspace` and `writable` are
     security fields, decided on the resolved path. `sandboxed` is True
     because the sandbox is set not to allow unsandboxed commands. `home` is
@@ -339,7 +339,7 @@ def claude_builtin_action(
 
 
 def builtin_floor() -> list[Rule]:
-    """The backend's floor rule for built-in tools (08 §4): a write outside
+    """The backend's floor rule for built-in tools (08, Floor): a write outside
     the writable folders, or in `.git`, is denied whatever the caller's rules
     say. Other backends' `file_write` actions have no `writable` field, so it
     never matches them."""
@@ -943,6 +943,17 @@ def _make_can_use_tool(
             )
         bare_name = _strip_server_prefix(tool_name)
         # Counts toward the round cap like any tool call (checked above).
+        if tool_name in _BUILTIN_TOOL_NAMES and (builtin is None or cwd is None):
+            # A caller tool arrives as `mcp__tradewind__<name>`, so a bare
+            # built-in name is never one. Without the setting and a cwd the
+            # path rules cannot run, and `caller_tool` would skip the floor.
+            reason = f"built-in tool {tool_name} is not set up for this session"
+            pending_events.append(
+                PermissionRequested(
+                    tool_name=tool_name, tool_input=input_dict, verdict="deny", reason=reason
+                )
+            )
+            return PermissionResultDeny(message=reason)
         if tool_name == _WEB_SEARCH_TOOL:
             action = claude_web_search_action(input_dict)
         elif builtin is not None and cwd is not None and tool_name in _BUILTIN_TOOL_NAMES:
@@ -1025,7 +1036,7 @@ def _builtin_settings(builtin: BuiltinTools) -> str:
 
 def _builtin_sandbox(builtin: BuiltinTools) -> dict[str, Any]:
     """The CLI's sandbox for Bash. `failIfUnavailable` makes a sandbox that
-    cannot start fail the command (the CLI default runs it unsandboxed).
+    cannot start fail the turn (the CLI default runs the command unsandboxed).
     `allowUnsandboxedCommands` is off, so a `dangerouslyDisableSandbox` call
     is refused."""
     return {

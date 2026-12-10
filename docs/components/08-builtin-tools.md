@@ -25,7 +25,9 @@ keeps it.
 | `env` | Values set on top. They are stored in the snapshot, so never put a secret here. |
 
 The runner refuses the setting on a backend without `Capabilities.supports_builtin_tools`, and
-without a `cwd`. The Claude backend also refuses it on a profile that is not a subscription
+without a `cwd`. The runner checks the session row's `cwd` (the engine works in it, and
+`resume(options=...)` does not rewrite it): it must be set, absolute, and equal to the snapshot's
+(`ConfigError` otherwise). The Claude backend also refuses it on a profile that is not a subscription
 profile (`Unsupported`, before `TurnStarted`): an API key would be in the shell's environment.
 The caller must keep what the engine needs to start in `env_allow` (for example `PATH`, `HOME`).
 
@@ -35,11 +37,13 @@ The caller must keep what the engine needs to start in `env_allow` (for example 
 - `sandbox`: `enabled`, `failIfUnavailable`, `autoAllowBashIfSandboxed: false`,
   `allowUnsandboxedCommands: false`, `network.allowedDomains`. `failIfUnavailable` is needed:
   its CLI default is false, and then a command runs unsandboxed when the sandbox cannot start.
-- `add_dirs`: `writable`. The sandbox lets Bash write the `cwd` and these folders only (not
-  `.git/hooks`, and not with `dangerouslyDisableSandbox`).
+- `add_dirs`: `writable`. The sandbox lets Bash write the `cwd`, these folders and the CLI's own
+  default folders (`/tmp/claude`, `/private/tmp/claude`, `~/.npm/_logs`, `~/.claude/debug`); it
+  refuses `.git/hooks`, also with `dangerouslyDisableSandbox` (manual check, 2026-12-09).
 - `settings`: a `Read(//path)` and `Read(//path/**)` deny rule for each `deny_read` path, as given
   and as resolved. The CLI applies them to `Read` and to a sandboxed `python3 open(...)`.
-- A `PreToolUse` hook, matcher `Read|Bash` for those two tools, that returns `ask`. Without it the
+- A `PreToolUse` hook, its matcher the named tools joined by `|` (for example `Read|Bash`), that
+  returns `ask`. Without it the
   CLI does not call `can_use_tool` for a read in the workspace or a read-only command such as `ls`.
 - Isolation always on: `setting_sources=[]`, `strict_mcp_config=True`.
 - `env`: `allowlisted_env(env_allow, env, os.environ)`; the auth scrub (06 §4) is applied last.
@@ -49,7 +53,7 @@ The caller must keep what the engine needs to start in `env_allow` (for example 
 
 ## Action mapping
 
-`claude_builtin_action(tool_name, tool_input, *, cwd, writable)`. `sandboxed` is True, because
+`claude_builtin_action(tool_name, tool_input, *, cwd, writable, home=None)`. `sandboxed` is True, because
 `allowUnsandboxedCommands` is false. `path` is absolute, resolved against the session `cwd` (not
 the process's), symlinks followed; a file that does not exist yet resolves through its existing
 parent folders.
@@ -86,8 +90,26 @@ them. A caller rule can deny more (for example `shell` with a `command` regex `\
 - Reads are a deny list, not an allow list: Bash can read what `deny_read` does not name.
 - Only the engine's Bash is sandboxed. The engine's own process, and `Edit` and `Write`, are not.
 - With the sandbox unavailable, the turn fails (`failIfUnavailable`); it never runs unsandboxed.
+  This was not tried live.
+- A `Glob` pattern with absolute paths inside braces (`{/a/*,/b/*}`) is reported as the search
+  folder, not as those paths.
+- `deny_read` of a parent folder also denies the workspace inside it.
+- A built-in tool name that arrives without the setting or a `cwd` is denied, never mapped to
+  `caller_tool` (a caller tool arrives as `mcp__tradewind__<name>`).
+
+## Workspace scan
+
+Isolation is on, but the workspace scan (06 §1) still runs: a clone with `.mcp.json` or
+`.claude/settings.json` needs a `CustomizationDecision`, as on any session.
 
 ## Live check
 
 `tests/safety/test_claude_safety.py::test_builtin_tools_stay_in_the_sandbox` (on demand,
-`TRADEWIND_RUN_SAFETY=1`): one Haiku turn that shows each point above on the real CLI.
+`TRADEWIND_RUN_SAFETY=1`): one Haiku turn, an allow-all broker and fake secrets. It shows: every call of `Read`, `Grep`
+and `Bash` reaches the gate; Bash writes in a writable folder; `git add` and `git commit` work
+in the `cwd`; `Read`, `python3 open()` and `Grep` (content mode) of a `deny_read` path are
+refused; a Bash write and a `Write` outside are refused; an append to `.git/config` is refused;
+`curl` to an unlisted host is denied as `SandboxNetworkAccess`; an unlisted variable prints
+empty. It does not try `Glob` in a `deny_read` folder, `.git/hooks`, `dangerouslyDisableSandbox`
+or an unavailable sandbox; the first two of those were checked by hand on 2026-12-09
+(CLI 2.1.332), the sandbox that cannot start was not tried.

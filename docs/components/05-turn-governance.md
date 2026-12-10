@@ -167,7 +167,7 @@ name, e.g. `default`/`auto`).
 | no broker | runner's default allow-all broker (`is_default_allow_all`) | per backend: Antigravity → engine_auto (owner M9); Codex keeps its read-only sandbox; Claude, LangChain unchanged | as the resulting mode |
 
 Engine_auto per backend:
-- **Claude:** built-in tools stay off (`tools=[]`); only the engine-side
+- **Claude:** built-in tools stay off (`tools=[]`) unless the session sets `builtin` (08); only the engine-side
   mode changes; caller tools still go through `can_use_tool` and the
   policy, so only the mode default changes. If PR 1 finds that the SDK's
   auto mode skips `can_use_tool`, Claude declares
@@ -319,7 +319,7 @@ refuses a caller tool of that name, and exposes `result_slot` (`attempts`,
 
 | | Gate | Observe | Work signals |
 |---|---|---|---|
-| **Claude** (`tools=[]`, built-ins off) | `can_use_tool` → `caller_tool`; `$turn.result_tool` = `StructuredOutput` | none (no built-in tools; work-silence on Claude is time since the last tool start or end, because it streams no tool output) | `include_partial_messages` `StreamEvent`s → `model_active` (never mapped to events or the mirror; a test proves plain-turn events are unchanged); tool-use/tool-result blocks → `started`/`ended`; `TaskStartedMessage` → `started(background)`, `TaskProgressMessage` → `active`, `TaskNotificationMessage` / `TaskUpdatedMessage.patch.status` terminal → `ended`; messages with `parent_tool_use_id` → `active` of that task |
+| **Claude** (`tools=[]`, built-ins off unless `builtin` is set: then `shell`, `file_read`, `file_write`, see 08) | `can_use_tool` → `caller_tool`; `$turn.result_tool` = `StructuredOutput` | none (built-in tools are gated, not observed; work-silence on Claude is time since the last tool start or end, because it streams no tool output) | `include_partial_messages` `StreamEvent`s → `model_active` (never mapped to events or the mirror; a test proves plain-turn events are unchanged); tool-use/tool-result blocks → `started`/`ended`; `TaskStartedMessage` → `started(background)`, `TaskProgressMessage` → `active`, `TaskNotificationMessage` / `TaskUpdatedMessage.patch.status` terminal → `ended`; messages with `parent_tool_use_id` → `active` of that task |
 | **Codex** | `commandExecution/requestApproval` → `shell`; `fileChange/requestApproval` → `file_write`; MCP elicitations for the shim → structural pass-through, then `caller_tool` inside `ToolHost`; other MCP elicitations → `mcp` (an unreadable tool name → `missing_critical_field`, keeping today's fail-closed rule) | `item/completed` of a command or file change that had **no** approval request → `shell`/`file_write` (record and after-the-fact stop only; `item/started` comes before a possible request, so it is never observed) | `item/started`/`item/completed`; `commandExecution/outputDelta`, `mcpToolCall/progress`, `autoApprovalReview/*`, `terminalInteraction` → `active`; message and reasoning deltas → `model_active` |
 | **LangChain** | its own loop → `caller_tool` | none | model stream chunks → `model_active`; tool execution → `started`/`ended`; in-turn compaction call → `model_active` |
 
@@ -329,7 +329,7 @@ refuses a caller tool of that name, and exposes `result_slot` (`attempts`,
   broad caller rule such as `shell → ask` therefore stops a turn after any
   sandboxed command Codex ran without asking (e.g. `ls`). Write narrow
   rules.
-- Engine-auto strength per engine: on Claude (built-ins off) engine_auto
+- Engine-auto strength per engine: on Claude (built-ins off, or gated through the policy when `builtin` is set) engine_auto
   changes only the mode default for caller tools; on Codex and
   Antigravity the engine's auto review decides its own tools inside its
   sandbox.
