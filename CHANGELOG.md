@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the release notes are generated from the PRs merged since the previous tag.
 
 ### Added
+- `BuiltinTools.allow_local_binding` (default false): the Claude backend sets the sandbox's
+  `network.allowLocalBinding`, so a sandboxed command can listen on a local port. Gradle needs it
+  for its file locks (a live check showed `SocketException: Operation not permitted` without it).
 - `SessionOptions.builtin` (`BuiltinTools`): a session turns on the Claude Code engine's own file
   and shell tools (`Read`, `Edit`, `Write`, `Glob`, `Grep`, `Bash`) in its Bash sandbox, with every
   call through the policy gate as a `shell`, `file_read` or `file_write` action. The setting names

@@ -1039,12 +1039,15 @@ def _builtin_sandbox(builtin: BuiltinTools) -> dict[str, Any]:
     cannot start fail the turn (the CLI default runs the command unsandboxed).
     `allowUnsandboxedCommands` is off, so a `dangerouslyDisableSandbox` call
     is refused."""
+    network: dict[str, Any] = {"allowedDomains": list(builtin.allowed_domains)}
+    if builtin.allow_local_binding:
+        network["allowLocalBinding"] = True
     return {
         "enabled": True,
         "failIfUnavailable": True,
         "autoAllowBashIfSandboxed": False,
         "allowUnsandboxedCommands": False,
-        "network": {"allowedDomains": list(builtin.allowed_domains)},
+        "network": network,
     }
 
 
