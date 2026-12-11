@@ -23,6 +23,7 @@ keeps it.
 | `allowed_domains` | The hosts that the sandbox may reach. |
 | `env_allow` | Names (a trailing `*` is a prefix) of the caller's variables the engine keeps. Every other variable of the process is passed as `""`. |
 | `env` | Values set on top. They are stored in the snapshot, so never put a secret here. |
+| `allow_local_binding` | A sandboxed command may listen on a local port (default false). Gradle needs it for its file locks, and a test that starts a local server needs it. Other local processes can then connect to that port. The SDK documents the setting as macOS only. |
 
 The runner refuses the setting on a backend without `Capabilities.supports_builtin_tools`, and
 without a `cwd`. The runner checks the session row's `cwd` (the engine works in it, and
@@ -35,7 +36,8 @@ The caller must keep what the engine needs to start in `env_allow` (for example 
 
 - `tools`: the named tools (and `WebSearch` when web search is on).
 - `sandbox`: `enabled`, `failIfUnavailable`, `autoAllowBashIfSandboxed: false`,
-  `allowUnsandboxedCommands: false`, `network.allowedDomains`. `failIfUnavailable` is needed:
+  `allowUnsandboxedCommands: false`, `network.allowedDomains`, and `network.allowLocalBinding`
+  when `allow_local_binding` is set. `failIfUnavailable` is needed:
   its CLI default is false, and then a command runs unsandboxed when the sandbox cannot start.
 - `add_dirs`: `writable`. The sandbox lets Bash write the `cwd`, these folders and the CLI's own
   default folders (`/tmp/claude`, `/private/tmp/claude`, `~/.npm/_logs`, `~/.claude/debug`); it

@@ -341,7 +341,8 @@ BuiltinToolName = Literal["Read", "Edit", "Write", "Glob", "Grep", "Bash"]
 class BuiltinTools(BaseModel):
     """The session's setting for the engine's own file and shell tools, which
     run in a sandbox. `env` is stored in the snapshot, so it is never a
-    secret; `env_allow` names are kept, and a trailing `*` makes a prefix."""
+    secret; `env_allow` names are kept, and a trailing `*` makes a prefix.
+    `allow_local_binding` lets a sandboxed command listen on a local port."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -351,6 +352,7 @@ class BuiltinTools(BaseModel):
     allowed_domains: tuple[str, ...] = ()
     env_allow: tuple[str, ...] = ()
     env: dict[str, str] = {}
+    allow_local_binding: bool = False
 
     @field_validator("tools")
     @classmethod

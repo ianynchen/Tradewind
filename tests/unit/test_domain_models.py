@@ -283,12 +283,19 @@ def test_builtin_tools_round_trip_through_the_snapshot() -> None:
         allowed_domains=("example.com",),
         env_allow=("PATH", "LC_*"),
         env={"MODE": "ci"},
+        allow_local_binding=True,
     )
     snap = SessionOptions(builtin=original).snapshot()
 
     assert builtin_from_snapshot(json.loads(json.dumps(snap))) == original
     assert builtin_from_snapshot({"tools": []}) is None
     assert SessionOptions().snapshot()["builtin"] is None
+
+
+def test_a_snapshot_before_local_binding_reads_as_false() -> None:
+    builtin = builtin_from_snapshot({"builtin": {"tools": ["Bash"]}})
+
+    assert builtin is not None and builtin.allow_local_binding is False
 
 
 @pytest.mark.parametrize(

@@ -2490,6 +2490,16 @@ async def test_builtin_tools_need_a_subscription_profile(tmp_path: Any) -> None:
     assert events == []  # raised before TurnStarted
 
 
+def test_options_with_builtin_local_binding(tmp_path: Any) -> None:
+    """`allow_local_binding` lets a sandboxed command listen on a local port (Gradle's file lock
+    service, a test server); the sandbox refuses it by default."""
+    builtin = _builtin_setting(tmp_path, allow_local_binding=True)
+
+    options = _options(_builtin_ctx(tmp_path, builtin))
+
+    assert options.sandbox["network"] == {"allowedDomains": ["pypi.org"], "allowLocalBinding": True}
+
+
 def test_the_backend_offers_builtin_tools_and_its_floor() -> None:
     backend = ClaudeBackend(_profile(), NativeStoreConfig())
 
