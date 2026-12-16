@@ -221,7 +221,7 @@ a `finally`, and keeping the `is_default_allow_all` marker.
 
 | Limit | Default | Fires when |
 |---|---|---|
-| model silence | 300 s | no open work and no `model_active` |
+| model silence | 300 s | no open work, and no `model_active` since the last model or work signal |
 | work silence | 1800 s | open work exists and none of it reported anything |
 | hard cap | `None` = backend default: none with the supervisor, 600 s without | total time; optional per turn |
 

@@ -18,9 +18,9 @@ WorkKind = Literal["tool", "background", "subagent"]
 class Limits:
     """The limits of one turn, in seconds (all positive).
 
-    `model_silence_s` applies while no work is open, `work_silence_s`
-    while work is open, `hard_cap_s` to the total active time; `None`
-    means no hard cap."""
+    `model_silence_s` applies while no work is open, counted from the last
+    model or work signal; `work_silence_s` while work is open;
+    `hard_cap_s` to the total active time; `None` means no hard cap."""
 
     model_silence_s: float
     work_silence_s: float
@@ -72,7 +72,10 @@ def next_deadline(
         if state.has_open_work:
             candidates.append((state.last_work_at + limits.work_silence_s, "work_silence"))
         else:
-            candidates.append((state.last_model_at + limits.model_silence_s, "model_silence"))
+            # The model cannot answer while it waits for work, so its silence
+            # counts from the work's end when that is the later signal.
+            quiet_since = max(state.last_model_at, state.last_work_at)
+            candidates.append((quiet_since + limits.model_silence_s, "model_silence"))
     if limits.hard_cap_s is not None:
         candidates.append((state.started_at + limits.hard_cap_s, "hard_cap"))
     if not candidates:
