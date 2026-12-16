@@ -19,8 +19,8 @@ class Limits:
     """The limits of one turn, in seconds (all positive).
 
     `model_silence_s` applies while no work is open, counted from the last
-    model or work signal, `work_silence_s` while work is open, `hard_cap_s` to the total active time; `None`
-    means no hard cap."""
+    model or work signal; `work_silence_s` while work is open;
+    `hard_cap_s` to the total active time; `None` means no hard cap."""
 
     model_silence_s: float
     work_silence_s: float
