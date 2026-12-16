@@ -82,6 +82,11 @@ def test_next_deadline_model_silence_without_open_work() -> None:
     assert next_deadline(10.0, _state(last_model_at=50.0), _LIMITS) == (350.0, "model_silence")
 
 
+def test_next_deadline_model_silence_counts_from_the_end_of_the_work() -> None:
+    state = _state(last_model_at=50.0, last_work_at=1500.0)
+    assert next_deadline(1500.0, state, _LIMITS) == (1800.0, "model_silence")
+
+
 def test_next_deadline_work_silence_with_open_work() -> None:
     state = _state(has_open_work=True, last_model_at=900.0, last_work_at=100.0)
     # Model activity does not keep stuck work alive: only the work's own
@@ -171,9 +176,25 @@ async def test_ended_work_returns_to_model_silence() -> None:
     await sup.run(fired)
 
     assert sup.open_items() == []
-    # Model silence counts from the start; the work's end is not model
-    # activity.
-    assert fired.calls == [("model_silence", 300.0, 300.0)]
+    # The model cannot answer while the work is open: its silence counts
+    # from the work's end (50), not from the turn's start.
+    assert fired.calls == [("model_silence", 300.0, 350.0)]
+
+
+async def test_work_longer_than_model_silence_does_not_end_the_turn() -> None:
+    clock = _Clock()
+    fired = _Fired()
+    sup = _supervisor(clock)
+    sup.model_active()
+    sup.started("t1", "tool", "make test")
+    clock.at(1500.0, lambda: sup.ended("t1"))
+    clock.at(1510.0, sup.model_active)
+    clock.at(1520.0, sup.engine_done)
+
+    await sup.run(fired)
+
+    assert fired.calls == []
+    assert clock.now == 1520.0
 
 
 async def test_pending_approval_pauses_all_limits() -> None:

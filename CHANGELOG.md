@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The model silence limit counts from the end of the last work item when that is later than the last
+  model signal. Before, a tool call longer than `model_silence_timeout_s` (300 s) ended the turn as
+  `interrupted (timeout)` at the moment the tool finished.
+
 ### Changed
 - The version comes from the git tag (hatch-vcs): the commit tagged `v0.17.0` builds as `0.17.0`,
   a later commit as a `.devN` version, and `tradewind.__version__` reads the installed version.
