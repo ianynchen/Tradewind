@@ -79,6 +79,33 @@ def test_migrate_is_idempotent(tmp_path: Path) -> None:
     ]
 
 
+def test_migrate_asks_no_name_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """yoyo logs each migration with `socket.getfqdn()`, a reverse DNS lookup: a machine whose
+    name server does not answer waited 35 s for each of the 3."""
+
+    def lookup(_name: str = "") -> str:
+        raise AssertionError("looked up the host name")
+
+    monkeypatch.setattr("socket.getfqdn", lookup)
+    db_path = tmp_path / "sessions.db"
+
+    SqliteSessionStore(db_path).migrate()
+
+    assert len(_applied_migration_ids(db_path)) == 3
+
+
+@pytest.mark.parametrize("folder", ["a#b", "a?b", "a%20b", "a b", "\u00fcber"])
+def test_migrate_reaches_a_store_whose_path_a_uri_would_escape(tmp_path: Path, folder: str) -> None:
+    home = tmp_path / folder
+    home.mkdir()
+    db_path = home / "sessions.db"
+
+    SqliteSessionStore(db_path).migrate()
+
+    assert len(_applied_migration_ids(db_path)) == 3
+    assert [path.name for path in tmp_path.iterdir()] == [folder]
+
+
 def test_migrate_upgrades_a_store_left_at_an_older_migration(tmp_path: Path) -> None:
     """The scenario migrations exist for, and the one the old
     hand-stepped `user_version` code had no test for: a store written by an
