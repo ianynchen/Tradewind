@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- The first open of a session store file asks no name server. Before, yoyo looked the host name up
+  once for each migration, so on a machine whose reverse DNS does not answer the first open took
+  106 s. yoyo's own log table (`_yoyo_log`) now stays empty; `_tradewind_yoyo_migrations` still
+  records which migrations are applied, and when.
+- A session store opens at a path that holds `#`, `?` or a `%` escape. Before, the migrations went
+  to another file.
 - The model silence limit counts from the end of the last work item when that is later than the last
   model signal. Before, a tool call longer than `model_silence_timeout_s` (300 s) ended the turn as
   `interrupted (timeout)` at the moment the tool finished.

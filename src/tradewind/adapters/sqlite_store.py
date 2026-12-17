@@ -20,8 +20,11 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
+from urllib.parse import quote
 
-from yoyo import get_backend, read_migrations
+from yoyo import read_migrations
+from yoyo.backends.core.sqlite3 import SQLiteBackend
+from yoyo.connections import parse_uri
 
 from tradewind.application.ports import SessionStorePort
 from tradewind.domain.errors import (
@@ -90,6 +93,18 @@ def _message_select_list(include_raw: bool, *, alias: str | None = None) -> str:
     return ", ".join(f"{prefix}{column}" for column in columns)
 
 
+class _StoreBackend(SQLiteBackend):  # type: ignore[misc,no-any-unimported]
+    """yoyo's SQLite backend without its `_yoyo_log` rows.
+
+    Each row holds `socket.getfqdn()`, a reverse DNS lookup that takes 35 s where no name server
+    answers, and nothing reads them: `_MIGRATION_TABLE` records which migrations are applied and
+    when.
+    """
+
+    def log_migration(self, _migration: object, _operation: str) -> None:
+        return None
+
+
 def _apply_file_migrations(db_path: str) -> None:
     """Apply the packaged migrations to a FILE-backed store through yoyo.
 
@@ -101,9 +116,13 @@ def _apply_file_migrations(db_path: str) -> None:
     leaves the rest of this adapter, which does all the row mapping, fully
     strict.
     """
-    backend = get_backend(  # type: ignore[misc]
-        f"sqlite:///{db_path}", migration_table=_MIGRATION_TABLE
+    # yoyo hands the path on inside a `file:` URI, where an unquoted `#`, `?` or `%20` names
+    # another file. What `yoyo.get_backend` does, with the class above.
+    backend = _StoreBackend(
+        parse_uri(f"sqlite:///{quote(db_path)}"),  # type: ignore[misc]
+        _MIGRATION_TABLE,
     )
+    backend.init_database()
     migrations = read_migrations(str(_MIGRATIONS_DIR))  # type: ignore[misc]
     with backend.lock():  # type: ignore[misc]
         backend.apply_migrations(backend.to_apply(migrations))  # type: ignore[misc]
