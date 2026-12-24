@@ -180,7 +180,8 @@ import queue
 import re
 import threading
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any, ClassVar, Final, cast
 
@@ -1613,8 +1614,11 @@ class CodexBackend(Backend):
             # own capability-mismatch handling for `ctx.output_schema`
             # (`supports_tool_round_cap` is False -- see `capabilities()`).
             raise Unsupported("max_tool_rounds is not enforceable on the codex backend")
-        async for event in self._run_turn(ctx):
-            yield event
+        # `aclosing`: an abandoned `run()` closes `_run_turn` (its cleanup, such
+        # as the engine interrupt) at once, not when the event loop gets to it.
+        async with aclosing(cast("AsyncGenerator[Event]", self._run_turn(ctx))) as events:
+            async for event in events:
+                yield event
 
     async def _run_turn(self, ctx: TurnContext) -> AsyncIterator[Event]:
         yield TurnStarted(turn_id=ctx.turn_id)

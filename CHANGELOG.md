@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- An abandoned turn (a `break` out of `Session.stream()`) closes the engine stream of the Claude,
+  Codex and Cursor adapters at once. Before, the close came later from the event loop, so the
+  engine's interrupt could come after the caller had moved on.
 - `Session.run()` ends the turn before it raises `TurnExecutionFailed`. Before, the turn was
   finalized later, so a caller that ran a new turn at once could get `TurnInProgress`.
 - The usage and the computed cost of a Codex turn are those of the turn. Before, the adapter used

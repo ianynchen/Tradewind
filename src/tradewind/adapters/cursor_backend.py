@@ -159,7 +159,8 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+from contextlib import aclosing
 from typing import Any, ClassVar, cast
 
 import anyio
@@ -534,8 +535,11 @@ class CursorBackend(Backend):
                 "policy_rules and permission_mode are not supported on the cursor backend: "
                 "it cannot intercept tool calls"
             )
-        async for event in self._run_turn(ctx):
-            yield event
+        # `aclosing`: an abandoned `run()` closes `_run_turn` (its cleanup, such
+        # as the engine interrupt) at once, not when the event loop gets to it.
+        async with aclosing(cast("AsyncGenerator[Event]", self._run_turn(ctx))) as events:
+            async for event in events:
+                yield event
 
     async def _run_turn(self, ctx: TurnContext) -> AsyncIterator[Event]:
         yield TurnStarted(turn_id=ctx.turn_id)

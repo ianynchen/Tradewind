@@ -628,6 +628,8 @@ async def test_run_interrupts_the_handle_when_abandoned_before_a_terminal_event(
                 events.append(event)
                 if isinstance(event, PermissionRequested):
                     break  # abandon the stream right after the worker's first event
+        # No await between the close and this check: the interrupt is already done.
+        assert interrupt_calls == [True]
     finally:
         await tool_host.stop_socket()
 
