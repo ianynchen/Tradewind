@@ -492,6 +492,11 @@ What to know when you read them:
 
 - **A turn that reached its time limit is not an error.** It has `tradewind.end_reason` = `timeout` and no
   `error.type`. Count the two values together if you want both.
+- **A cancelled or abandoned turn counts as failed.** Only a stop through `interrupt` gives `interrupted`.
+  When a server stops with open turns, or an application cancels the task of a turn, each of them has
+  `tradewind.end_reason` = `error` and `error.type` = `_OTHER`. So a restart can show as a few errors.
+- **The duration of a turn includes the time that it waits for a person,** for example for the answer to a
+  permission question. The time limit of the turn stops in that time, the metric does not.
 - **A denied tool of the engine looks like a failed one.** When the permission rules refuse a tool of the
   engine itself (for example Claude's `Bash`), its `error.type` is `_OTHER`. Only the caller's own
   tools give `denied`.
@@ -503,7 +508,11 @@ What to know when you read them:
   its example. A trace that the sampler left out is never an example.
 - **No id and no text is an attribute:** each different value would be a new series. The ids are on the spans.
 - **Sum over the instances.** The SDK gives each start of the process a new `service.instance.id`, which a
-  server such as Grafana Cloud can make a label. A graph over a restart must sum over it.
+  server such as Grafana Cloud can make a label. A graph over a restart must sum over it. For the same
+  reason the first failure after a start can be missing from `increase(...)`: its series starts with the
+  value 1, and Prometheus sees no step from 0.
+- **When the address is down, the counts are not lost:** they go out in full when it is back. The example
+  traces of that time are lost.
 - **The SDK's own metrics are off.** `OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED=true` switches on the metrics
   that the SDK makes about its queues and exporters (`otel.sdk.*`).
 
