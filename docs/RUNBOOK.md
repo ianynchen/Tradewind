@@ -295,6 +295,7 @@ Tradewind adds no lock. Give each concurrent session its own checkout or worktre
 | Variable | Gates | Notes |
 |---|---|---|
 | `TRADEWIND_RUN_CLAUDE_INTEGRATION=1` | `tests/conformance/test_claude.py`, `tests/integration/test_claude_live.py` | Requires a real Claude Code subscription login on the machine; real, billed-by-subscription API calls (~40s for the full matrix). |
+| `TRADEWIND_RUN_CLAUDE_INTEGRATION=1` (also) | `tests/integration/test_telemetry_live.py` | Two tiny real turns, one with a caller's tool; checks the spans through an in-memory exporter. |
 | `TRADEWIND_RUN_CODEX_INTEGRATION=1` | `tests/conformance/test_codex.py` | Requires a real ChatGPT/Codex subscription login; spawns real `codex app-server` subprocesses (~100s for the full matrix). The governance tests moved to `tests/safety/test_codex_safety.py` (gate `TRADEWIND_RUN_SAFETY=1`). |
 | `TRADEWIND_RUN_SAFETY=1` | `tests/safety/` (Claude and Codex workspace safety and governance tests) | Real subscription logins for both engines; about 80 s; on demand only, after an engine upgrade. See "Workspace safety suite". |
 | `TRADEWIND_RUN_LANGCHAIN_INTEGRATION=1` | `tests/conformance/test_langchain_live.py` | Real Anthropic API calls for structured output (FR-1.3): proves the forced schema-tool call is accepted with caller tools bound. Needs `ANTHROPIC_API_KEY` in the operator's environment (read only from there, never from a file); `claude-haiku-4-5`, `max_tokens=256`, 5 model calls in total. |
@@ -304,6 +305,96 @@ Tradewind adds no lock. Give each concurrent session its own checkout or worktre
 
 None of these are read by the Tradewind library itself (NFR-5/FR-10.4: no env reads by the
 library) — they are read only by the test files that need real credentials to run.
+
+## Telemetry (FR-13)
+
+Tradewind makes spans with the OpenTelemetry API and never sets up an SDK, an exporter or a log
+handler. The application does that. With no SDK the spans do nothing.
+
+```python
+from opentelemetry import trace
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+
+provider = TracerProvider(resource=Resource.create({"service.name": "my-app"}))
+provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+trace.set_tracer_provider(provider)  # before the first turn
+```
+
+Costs are USD (`tradewind.cost_currency` is on each span with a cost). A turn with no reported
+usage or cost has no such attribute. `gen_ai.usage.input_tokens` is input + cache read + cache
+write; the `input` of `langfuse.observation.usage_details` does not include the cache.
+
+### Span `turn` (one for each turn that began; a child of the caller's current span)
+
+| Attribute | Value |
+|---|---|
+| `gen_ai.operation.name` | `invoke_agent` |
+| `gen_ai.provider.name` | `anthropic` (claude), `openai` (codex), else the backend name |
+| `gen_ai.request.model`, `gen_ai.conversation.id` | model id; session id |
+| `tradewind.backend`, `tradewind.turn_id`, `tradewind.effort` | backend name; turn id; effort (when set) |
+| `tradewind.status` | `completed`, `failed` or `interrupted` |
+| `tradewind.end_reason` | the end reason; `error` for a failed turn |
+| `gen_ai.usage.input_tokens`, `.output_tokens`, `.cache_read.input_tokens`, `.cache_creation.input_tokens` | when usage is reported |
+| `gen_ai.usage.cost`, `tradewind.cost_currency` | USD; when a cost is reported |
+| `langfuse.observation.type`, `.usage_details`, `.cost_details` | `generation`; JSON for Langfuse |
+
+A failed turn has span status ERROR with no description.
+
+### Span `tool: <name>` (one for each tool call; a child of its turn span)
+
+| Attribute | Value |
+|---|---|
+| `gen_ai.operation.name`, `gen_ai.tool.name` | `execute_tool`; the tool name |
+| `langfuse.observation.type` | `tool` |
+| `tradewind.is_error` | true or false, when the call ended with a result |
+| `tradewind.denied` | true for a call that policy denied (a zero-length span) |
+
+A caller's tool is current inside its handler, so a span that the handler makes is a child of the
+tool span. The tools of a Codex or Cursor engine (command, file change, web search) come as one
+finished item: their spans have zero length. A call that the engine refused before the handler
+also has a zero-length span.
+
+### Text and `trace_text`
+
+`TradewindConfig.trace_text` is false by default: no text is on any span. When true, the text is
+put only in the attributes of `tradewind.TEXT_ATTRIBUTES`:
+`langfuse.observation.input` (system prompt and prompt of a turn; input of a tool),
+`langfuse.observation.output` (answer or structured output; result of a tool) and
+`tradewind.error` (error text of a failed turn). To send no text to one exporter while another
+gets it, wrap that exporter and remove those keys before export:
+
+```python
+from tradewind import TEXT_ATTRIBUTES
+
+class DropText(SpanExporter):  # opentelemetry.sdk.trace.export.SpanExporter
+    def __init__(self, inner): self._inner = inner
+    def export(self, spans):
+        for span in spans:
+            for key in TEXT_ATTRIBUTES:
+                span._attributes.pop(key, None)  # the attributes of an ended span
+        return self._inner.export(spans)
+    def shutdown(self): self._inner.shutdown()
+```
+
+The `mcp` library makes its own spans. They can hold exception text in events and in status
+descriptions, and `TEXT_ATTRIBUTES` does not cover them. An application that must send no text
+removes those too (for example, drop the events and the status description of every span from
+the instrumentation scope of `mcp`).
+
+### Log line of a turn
+
+Each turn that began writes one INFO record on `tradewind.application.turn_runner`, message
+`turn ended: <status>`, with these `extra` fields: `session_id`, `turn_id`, `backend`, `model`,
+`status`, `end_reason`, `duration_s` (monotonic seconds from the start of the turn),
+`tokens_input`, `tokens_output`, `tokens_cache_read`, `tokens_cache_write`, `cost_usd`. Tokens and
+cost are None when the backend reported none. It never holds text, also not the error text of a
+failed turn, and it is written also when the turn span could not be made.
+
+Live check: `TRADEWIND_RUN_CLAUDE_INTEGRATION=1 uv run pytest -m integration
+tests/integration/test_telemetry_live.py` (a few tiny turns on the Claude subscription).
 
 ## Lessons
 

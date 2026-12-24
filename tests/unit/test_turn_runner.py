@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import logging
 import warnings
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import aclosing
@@ -38,7 +39,9 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatResult
 from langchain_core.runnables import Runnable
+from opentelemetry import trace
 from pydantic import ConfigDict, Field, SecretStr
+from telemetry_support import MARKER, ScriptedBackend, completed, failed
 
 from tradewind.adapters.langchain_backend import LangchainBackend
 from tradewind.application import client as _client
@@ -3025,3 +3028,109 @@ async def test_langchain_plain_tool_turn_events_and_mirror_rows_are_unchanged(
         ("tool", "tool_result", {"tool_use_id": "c1", "content": "ok", "is_error": False}),
         ("assistant", "text", {"text": "done"}),
     ]
+
+
+# --- the log line of a turn (MERIDIAN-246) ---
+
+_LOG_FIELDS = [
+    "session_id",
+    "turn_id",
+    "backend",
+    "model",
+    "status",
+    "end_reason",
+    "duration_s",
+    "tokens_input",
+    "tokens_output",
+    "tokens_cache_read",
+    "tokens_cache_write",
+    "cost_usd",
+]
+
+
+async def _turn_session(tmp_path: Path, events: list[Any], **kwargs: Any) -> Any:
+    tw = Tradewind(_config(tmp_path, _profile()))
+    tw._backends["default"] = ScriptedBackend(_profile(), events, **kwargs)
+    return await tw.create(_VALID_ID, SessionOptions())
+
+
+def _turn_lines(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.getMessage().startswith("turn ended")]
+
+
+async def test_a_completed_turn_writes_one_log_line_with_no_text(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    usage = {"input_tokens": 10, "output_tokens": 3, "cache_read_input_tokens": 5}
+    session = await _turn_session(tmp_path, [completed(f"answer {MARKER}", usage=usage, cost=0.5)])
+    with caplog.at_level(logging.INFO, logger="tradewind.application.turn_runner"):
+        await session.run(f"prompt {MARKER}")
+
+    [line] = _turn_lines(caplog)
+    assert line.getMessage() == "turn ended: completed"
+    assert line.name == "tradewind.application.turn_runner"
+    assert line.levelno == logging.INFO
+    fields = {k: getattr(line, k) for k in _LOG_FIELDS}
+    assert (fields["session_id"], fields["backend"], fields["model"]) == (
+        _VALID_ID,
+        "langchain",
+        "model-standard",
+    )
+    assert (fields["status"], fields["end_reason"]) == ("completed", "end_turn")
+    assert (fields["tokens_input"], fields["tokens_output"]) == (10, 3)
+    assert (fields["tokens_cache_read"], fields["tokens_cache_write"]) == (5, 0)
+    assert fields["cost_usd"] == 0.5
+    assert 0 <= fields["duration_s"] < 60
+    assert MARKER not in str(line.__dict__)
+
+
+async def test_a_turn_without_usage_has_none_tokens(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    session = await _turn_session(tmp_path, [completed()])
+    with caplog.at_level(logging.INFO, logger="tradewind.application.turn_runner"):
+        await session.run("hi")
+
+    [line] = _turn_lines(caplog)
+    assert [getattr(line, f) for f in _LOG_FIELDS[7:]] == [None] * 5
+
+
+async def test_a_failed_turn_logs_end_reason_error_and_no_error_text(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    session = await _turn_session(tmp_path, [failed(f"error {MARKER}")])
+    with caplog.at_level(logging.INFO, logger="tradewind.application.turn_runner"):
+        async for _ in session.stream("hi"):
+            pass
+
+    [line] = _turn_lines(caplog)
+    assert (line.getMessage(), line.end_reason) == ("turn ended: failed", "error")
+    assert MARKER not in str(line.__dict__)
+
+
+async def test_a_turn_logs_one_line_also_when_the_span_could_not_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("tracer down")
+
+    monkeypatch.setattr(trace, "get_tracer", broken)
+    session = await _turn_session(tmp_path, [completed()])
+    with caplog.at_level(logging.INFO, logger="tradewind.application.turn_runner"):
+        await session.run("hi")
+
+    assert len(_turn_lines(caplog)) == 1
+
+
+async def test_an_error_in_the_log_line_does_not_change_the_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("log down")
+
+    monkeypatch.setattr(_turn_runner, "_turn_ended_extra", broken)
+    session = await _turn_session(tmp_path, [completed("fine")])
+
+    result = await session.run("hi")
+
+    assert (result.status, result.final_text) == ("completed", "fine")

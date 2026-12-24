@@ -23,6 +23,7 @@ import contextlib
 import json
 import logging
 import os
+import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
@@ -44,7 +45,7 @@ from tradewind.application.process_report import (
 )
 from tradewind.application.resume import ResumePlanner
 from tradewind.application.supervisor import WorkSupervisor
-from tradewind.application.telemetry import TurnEnd, TurnTrace
+from tradewind.application.telemetry import TurnEnd, TurnTrace, tokens
 from tradewind.application.tool_host import RESULT_TOOL_NAME, SHIM_MODULE, ToolHost
 from tradewind.application.web_fetch import FETCH_TOOL_NAME, fetch_tool
 from tradewind.application.workspace_decision import apply_delete, check_backup_dir, resolve
@@ -81,6 +82,28 @@ from tradewind.domain.policy import Rule, TurnVars, floor_tradewind
 from tradewind.domain.supervision import Limits
 
 _logger = logging.getLogger(__name__)
+
+
+def _turn_ended_extra(
+    end: TurnEnd, session_id: str, turn_id: str, backend: str, model: ModelSpec, started: float
+) -> dict[str, object]:
+    """The fields of the log line of a turn: ids, outcome, time, tokens and cost
+    (None when not reported). Never text."""
+    counted = tokens(end.usage) if end.usage else None
+    return {
+        "session_id": session_id,
+        "turn_id": turn_id,
+        "backend": backend,
+        "model": model.model,
+        "status": end.status,
+        "end_reason": end.reason,
+        "duration_s": time.monotonic() - started,
+        "tokens_input": counted.input if counted else None,
+        "tokens_output": counted.output if counted else None,
+        "tokens_cache_read": counted.cache_read if counted else None,
+        "tokens_cache_write": counted.cache_write if counted else None,
+        "cost_usd": end.cost_usd,
+    }
 
 
 class _CompactHistory(Protocol):
@@ -761,6 +784,7 @@ class TurnRunner:
             raise TurnInProgress(f"session {session_id!r} is busy (turn or compaction in flight)")
         await anyio.to_thread.run_sync(self._store.begin_turn, session_id, turn_id, None)
         self._busy.add(session_id)
+        started = time.monotonic()
         turn_trace = TurnTrace(
             session_id=session_id,
             turn_id=turn_id,
@@ -1430,17 +1454,25 @@ class TurnRunner:
                 error = None if interrupted else "turn ended without emitting a terminal event"
             if end_reason is None and terminal_status == "interrupted":
                 end_reason = "timeout" if timed_out[0] else "interrupted"
-            turn_trace.end(
-                TurnEnd(
-                    terminal_status,
-                    end_reason,
-                    usage or {},
-                    cost_usd,
-                    error,
-                    final_text,
-                    structured_output,
-                )
+            turn_end = TurnEnd(
+                terminal_status,
+                end_reason,
+                usage or {},
+                cost_usd,
+                error,
+                final_text,
+                structured_output,
             )
+            turn_trace.end(turn_end)
+            try:
+                _logger.info(
+                    f"turn ended: {terminal_status}",
+                    extra=_turn_ended_extra(
+                        turn_end, session_id, turn_id, backend.name, model_spec, started
+                    ),
+                )
+            except Exception:
+                _logger.exception("turn end log failed", extra={"turn_id": turn_id})
             # Shielded: this write must land even if the surrounding task is
             # itself being cancelled (e.g. the caller's own task group is
             # tearing down while this `finally` runs) -- an unfinalized turn

@@ -27,6 +27,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the release notes are generated from the PRs merged since the previous tag.
 
 ### Added
+- Telemetry with the OpenTelemetry API (`opentelemetry-api`): one `turn` span for each turn and one
+  `tool: <name>` span for each tool call, with tokens, cost (USD), status and end reason. With no
+  SDK set up in the application the spans do nothing. Tradewind never sets up an SDK or an exporter.
+  `TradewindConfig.trace_text` (default false) puts the text of a turn on the spans, only in the
+  attributes of `TEXT_ATTRIBUTES`; an application removes those attributes for an exporter that
+  must not see text. Each turn also writes one INFO log line `turn ended: <status>` (logger
+  `tradewind.application.turn_runner`) with ids, outcome, `duration_s`, tokens and `cost_usd`,
+  and never text. See `docs/RUNBOOK.md` "Telemetry".
 - `BuiltinTools.allow_local_binding` (default false): the Claude backend sets the sandbox's
   `network.allowLocalBinding`, so a sandboxed command can listen on a local port. Gradle needs it
   for its file locks (a live check showed `SocketException: Operation not permitted` without it).

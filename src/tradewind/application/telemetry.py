@@ -61,6 +61,11 @@ class TurnEnd:
     final_text: str | None = None
     structured_output: Mapping[str, object] | None = None
 
+    @property
+    def reason(self) -> str:
+        """The end reason that is reported: `error` for a failed turn."""
+        return self.end_reason or "error"
+
 
 @dataclass(frozen=True)
 class Tokens:
@@ -466,7 +471,7 @@ def _one_item_text(kind: str, content: Mapping[str, object]) -> tuple[object, ob
 def _end_attributes(end: TurnEnd) -> dict[str, AttributeValue]:
     attributes: dict[str, AttributeValue] = {
         "tradewind.status": end.status,
-        "tradewind.end_reason": end.end_reason or "error",
+        "tradewind.end_reason": end.reason,
     }
     if end.usage:
         counted = tokens(end.usage)

@@ -40,6 +40,8 @@ class TradewindConfig(BaseModel):
     tool_host: ToolHostConfig = ToolHostConfig()
     defaults: TurnDefaults = TurnDefaults()             # default tier, timeouts
     on_event: EventHook | None = None     # observability tap (logging/metrics), never control flow
+    trace_text: bool = False              # FR-13.3: put prompts, answers, tool and error text on the
+                                          # telemetry spans (attributes of TEXT_ATTRIBUTES only)
 
 class Profile(BaseModel):
     backend: BackendName                  # 'claude' | 'codex' | 'cursor' | 'langchain'
@@ -70,6 +72,7 @@ Decisions:
 | Multiple instances | supported | Two `Tradewind(config)` instances with different stores/profiles may coexist in one process (tests, migrations). No per-instance module-level state; a constant import-time store-factory seam (set once by the package root for layering) is permitted. |
 | Secrets | `SecretStr` / provider callable | Keys never repr into logs; callable supports rotation without reconstructing the client. |
 | Backend-specific knobs | `Profile.backend_options` passthrough | Keeps `TradewindConfig` backend-agnostic; the adapter validates its own dict at startup, not at first turn. Known keys: codex `sandbox`, `approval_policy`; claude `isolated` (0.14, RUNBOOK). |
+| Telemetry | OpenTelemetry API; no SDK set up | The application owns the SDK and the exporter (NFR-5). With none, the spans do nothing. `trace_text` is off by default; see RUNBOOK "Telemetry". |
 | Observability | `on_event` tap | Host logging/metrics without subclassing; the tap observes the normalized stream and cannot alter it. |
 
 ## Client API
