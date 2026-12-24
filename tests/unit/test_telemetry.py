@@ -8,6 +8,7 @@ import gc
 import json
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar
 
 import anyio
@@ -28,6 +29,7 @@ from telemetry_support import (  # noqa: F401
     spans,
 )
 
+from tradewind import TEXT_ATTRIBUTES
 from tradewind.adapters.cursor_backend import sdk_message_items
 from tradewind.application.client import Tradewind
 from tradewind.application.config import TradewindConfig
@@ -61,11 +63,18 @@ def _profile(backend: BackendName = "langchain") -> Profile:
 
 
 async def _session(
-    tmp_path: Path, backend: ScriptedBackend | None = None, *, options: SessionOptions | None = None
+    tmp_path: Path,
+    backend: ScriptedBackend | None = None,
+    *,
+    options: SessionOptions | None = None,
+    trace_text: bool = False,
 ):  # type: ignore[no-untyped-def]
     profile = _profile()
     config = TradewindConfig(
-        profiles={"default": profile}, default_profile="default", store=tmp_path / "s.db"
+        profiles={"default": profile},
+        default_profile="default",
+        store=tmp_path / "s.db",
+        trace_text=trace_text,
     )
     tw = Tradewind(config)
     if backend is not None:
@@ -487,9 +496,11 @@ def _child_of(span: ReadableSpan, parent: ReadableSpan) -> bool:
     return span.parent is not None and span.parent.span_id == parent.context.span_id
 
 
-async def _run_script(tmp_path: Path, script, options=None, *, backend_class=ScriptBackend):  # type: ignore[no-untyped-def]
+async def _run_script(  # type: ignore[no-untyped-def]
+    tmp_path: Path, script, options=None, *, backend_class=ScriptBackend, trace_text: bool = False
+):
     backend = backend_class(_profile(), script)
-    session = await _session(tmp_path, backend, options=options)
+    session = await _session(tmp_path, backend, options=options, trace_text=trace_text)
     return await session.run("hi")
 
 
@@ -1252,3 +1263,331 @@ async def test_a_cursor_custom_tool_item_and_its_host_call_are_one_span(
 
     [tool] = _tool_spans(spans)
     assert tool.name == "tool: probe"
+
+
+# --- the text setting (MERIDIAN-246, task 4) ---
+
+_IN = "langfuse.observation.input"
+_OUT = "langfuse.observation.output"
+_ERR = "tradewind.error"
+
+
+def test_text_attributes_are_the_three_names() -> None:
+    assert {_IN, _OUT, _ERR} == TEXT_ATTRIBUTES
+
+
+async def _traced_turn(tmp_path: Path, events: list[Event], **options: object) -> None:
+    session = await _session(
+        tmp_path,
+        ScriptedBackend(_profile(), events),
+        options=SessionOptions(**options),  # type: ignore[arg-type]
+        trace_text=True,
+    )
+    async for _ in session.stream("the prompt é"):
+        pass
+
+
+async def test_a_completed_turn_has_its_input_and_the_final_text(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    await _traced_turn(tmp_path, [completed("the answer")], system_prompt="be brief")
+
+    [turn] = spans.turns()
+    assert _attrs(turn)[_IN] == '{"system_prompt": "be brief", "prompt": "the prompt é"}'
+    assert _attrs(turn)[_OUT] == "the answer"
+    assert _ERR not in _attrs(turn)
+
+
+async def test_a_turn_with_a_schema_has_the_structured_output_as_json(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    done = completed("raw")
+    done.result.structured_output = {"k": "é"}
+    await _traced_turn(tmp_path, [done])
+
+    [turn] = spans.turns()
+    assert _attrs(turn)[_OUT] == '{"k": "é"}'
+
+
+async def test_a_failed_turn_has_its_error_text(spans: SpanLog, tmp_path: Path) -> None:  # noqa: F811
+    await _traced_turn(tmp_path, [failed("it broke")])
+
+    [turn] = spans.turns()
+    assert _attrs(turn)[_ERR] == "it broke"
+    assert _OUT not in _attrs(turn)
+
+
+async def test_the_input_is_the_callers_prompt_not_the_folded_one(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    class NoSystemPrompt(ScriptedBackend):
+        def capabilities(self):  # type: ignore[no-untyped-def]
+            return super().capabilities().model_copy(update={"supports_system_prompt": False})
+
+    session = await _session(
+        tmp_path,
+        NoSystemPrompt(_profile(), [completed()]),
+        options=SessionOptions(system_prompt="rules"),
+        trace_text=True,
+    )
+    await session.run("plain")
+
+    [turn] = spans.turns()
+    assert _attrs(turn)[_IN] == '{"system_prompt": "rules", "prompt": "plain"}'
+
+
+async def test_a_caller_tool_has_its_input_and_result(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    async def handler(**_: object) -> str:
+        return "result é"
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        await ctx.tools.call("probe", {"q": "é", "p": Path("/x")})
+        return
+        yield
+
+    await _run_script(
+        tmp_path, script, SessionOptions(tools=[_tool("probe", handler)]), trace_text=True
+    )
+
+    [tool] = _tool_spans(spans)
+    assert _attrs(tool)[_IN] == '{"q": "é", "p": "/x"}'
+    assert _attrs(tool)[_OUT] == "result é"
+    assert _ERR not in _attrs(tool)
+    assert len(spans.turns()) == 1
+
+
+async def test_a_failing_handler_has_the_error_result_as_output(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    async def handler(**_: object) -> str:
+        raise ValueError("bad")
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        await ctx.tools.call("probe", {})
+        return
+        yield
+
+    await _run_script(
+        tmp_path, script, SessionOptions(tools=[_tool("probe", handler)]), trace_text=True
+    )
+
+    [tool] = _tool_spans(spans)
+    assert _attrs(tool)[_OUT] == "bad"
+    assert _ERR not in _attrs(tool)
+
+
+async def test_an_engine_tool_has_its_input_and_result(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    async def script(ctx):  # type: ignore[no-untyped-def]  # noqa: ARG001
+        yield _use("a", "Read", path="/f")
+        yield _result("a")
+
+    await _run_script(tmp_path, script, trace_text=True)
+
+    [tool] = _tool_spans(spans)
+    assert _attrs(tool)[_IN] == '{"path": "/f"}'
+    assert _attrs(tool)[_OUT] == f"out {MARKER}"
+
+
+async def test_an_engine_tool_open_at_the_turn_end_has_its_input_and_no_output(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    async def script(ctx):  # type: ignore[no-untyped-def]  # noqa: ARG001
+        yield _use("a", "Read", path="/f")
+
+    await _run_script(tmp_path, script, trace_text=True)
+
+    [tool] = _tool_spans(spans)
+    assert _attrs(tool)[_IN] == '{"path": "/f"}'
+    assert _OUT not in _attrs(tool)
+
+
+async def test_a_refused_call_has_its_input_and_the_result_as_output(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    async def handler(**_: object) -> str:
+        raise AssertionError("a refused call must not run")
+
+    async def script(ctx):  # type: ignore[no-untyped-def]  # noqa: ARG001
+        yield _use("c1", f"{_PREFIX}probe", q="x")
+        yield _result("c1", is_error=True)
+
+    await _run_script(
+        tmp_path,
+        script,
+        SessionOptions(tools=[_tool("probe", handler)]),
+        backend_class=ClaudeNamedBackend,
+        trace_text=True,
+    )
+
+    [tool] = _tool_spans(spans)
+    assert _attrs(tool)[_IN] == '{"q": "x"}'
+    assert _attrs(tool)[_OUT] == f"out {MARKER}"
+
+
+async def test_a_call_denied_by_the_event_has_its_input_and_no_output(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    async def handler(**_: object) -> str:
+        raise AssertionError("a denied tool must not run")
+
+    async def event_script(ctx):  # type: ignore[no-untyped-def]  # noqa: ARG001
+        yield _use("c1", f"{_PREFIX}probe", q="x")
+        yield PermissionRequested(tool_name="probe", tool_input={"q": "x"}, verdict="deny")
+        yield _result("c1", is_error=True)
+
+    await _run_script(
+        tmp_path,
+        event_script,
+        SessionOptions(tools=[_tool("probe", handler)]),
+        backend_class=ClaudeNamedBackend,
+        trace_text=True,
+    )
+
+    [tool] = _tool_spans(spans)
+    assert _attrs(tool)[_IN] == '{"q": "x"}'
+    assert _OUT not in _attrs(tool)
+
+
+async def test_a_call_denied_by_the_host_has_its_input_and_no_output(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    async def handler(**_: object) -> str:
+        raise AssertionError("a denied tool must not run")
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        await ctx.tools.call("probe", {"q": "y"})
+        return
+        yield
+
+    await _run_script(
+        tmp_path,
+        script,
+        SessionOptions(tools=[_tool("probe", handler)], permission_broker=_DenyAll()),
+        backend_class=CodexNamedBackend,
+        trace_text=True,
+    )
+
+    [tool] = _tool_spans(spans)
+    assert _attrs(tool)[_IN] == '{"q": "y"}'
+    assert _OUT not in _attrs(tool)
+
+
+@pytest.mark.parametrize(
+    ("kind", "content", "text_in", "text_out"),
+    [
+        (
+            "command_execution",
+            {"command": "echo hi", "status": "completed", "output": "hi\n"},
+            "echo hi",
+            "hi\n",
+        ),
+        (
+            "file_change",
+            {"status": "completed", "changes": [{"path": "é.py", "kind": "add"}]},
+            '[{"path": "é.py", "kind": "add"}]',
+            None,
+        ),
+        (
+            "web_search",
+            {"query": "find é", "results": ["a", "b"], "action": None, "queries": ["find é"]},
+            "find é",
+            '["a", "b"]',
+        ),
+        ("web_search", {"query": None, "results": None}, None, None),
+    ],
+)
+async def test_each_codex_kind_has_its_text(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+    kind: str,
+    content: dict[str, object],
+    text_in: str | None,
+    text_out: str | None,
+) -> None:
+    async def script(ctx):  # type: ignore[no-untyped-def]  # noqa: ARG001
+        yield _item(kind, **content)
+
+    await _run_script(tmp_path, script, trace_text=True)
+
+    [tool] = _tool_spans(spans)
+    assert _attrs(tool).get(_IN) == text_in
+    assert _attrs(tool).get(_OUT) == text_out
+
+
+async def test_the_marker_in_every_text_field_is_only_in_the_text_attributes(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    async def handler(**_: object) -> str:
+        return f"result {MARKER}"
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        await ctx.tools.call("probe", {"q": MARKER})
+        yield _use("a", "Read", path=MARKER)
+        yield _result("a", is_error=True)
+        yield _item("command_execution", command=MARKER, status="failed", output=MARKER)
+        yield _item("file_change", status="completed", changes=[{"path": MARKER}])
+        yield _item("web_search", query=MARKER, results=MARKER)
+
+    class MarkedBackend(ScriptBackend):
+        async def run(self, ctx):  # type: ignore[no-untyped-def]
+            yield TurnStarted(turn_id=ctx.turn_id)
+            async for event in self._script(ctx):
+                yield event
+            yield failed(f"error {MARKER}")
+
+    session = await _session(
+        tmp_path,
+        MarkedBackend(_profile(), script),
+        options=SessionOptions(system_prompt=MARKER, tools=[_tool("probe", handler)]),
+        trace_text=True,
+    )
+    async for _ in session.stream(MARKER):
+        pass
+
+    finished = spans.finished()
+    assert len(finished) == 6
+    assert (
+        sum(MARKER in str(_attrs(span).get(key)) for span in finished for key in TEXT_ATTRIBUTES)
+        >= 7
+    )
+    for span in finished:
+        for key, value in _attrs(span).items():
+            if key not in TEXT_ATTRIBUTES:
+                assert MARKER not in str(value)
+        assert span.name.count(MARKER) == 0
+        assert span.events == ()
+        assert span.status.description is None
+
+
+async def test_with_the_setting_off_no_json_is_built(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def no_json(*_args: object, **_kw: object) -> str:
+        raise AssertionError("JSON was built with the setting off")
+
+    monkeypatch.setattr("tradewind.application.telemetry.json", SimpleNamespace(dumps=no_json))
+
+    async def script(ctx):  # type: ignore[no-untyped-def]  # noqa: ARG001
+        yield _use("a", "Read", path="/f")
+        yield _result("a")
+
+    await _run_script(tmp_path, script)
+
+    assert _IN not in _attrs(_tool_spans(spans)[0])

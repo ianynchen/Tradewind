@@ -762,7 +762,11 @@ class TurnRunner:
         await anyio.to_thread.run_sync(self._store.begin_turn, session_id, turn_id, None)
         self._busy.add(session_id)
         turn_trace = TurnTrace(
-            session_id=session_id, turn_id=turn_id, backend=backend.name, model=model_spec
+            session_id=session_id,
+            turn_id=turn_id,
+            backend=backend.name,
+            model=model_spec,
+            trace_text=self._config.trace_text,
         )
 
         terminal_status: TurnStatus | None = None
@@ -908,6 +912,7 @@ class TurnRunner:
                     last_turn_usage = finished[-1].usage
                     last_turn_id = finished[-1].turn_id
             effective_system_prompt = _effective_system_prompt(session_row, overrides)
+            turn_trace.input(effective_system_prompt, prompt)
             if (
                 session_row.native_session_id is not None
                 and backend.capabilities().supports_transcript_read
@@ -1425,7 +1430,17 @@ class TurnRunner:
                 error = None if interrupted else "turn ended without emitting a terminal event"
             if end_reason is None and terminal_status == "interrupted":
                 end_reason = "timeout" if timed_out[0] else "interrupted"
-            turn_trace.end(TurnEnd(terminal_status, end_reason, usage or {}, cost_usd, error))
+            turn_trace.end(
+                TurnEnd(
+                    terminal_status,
+                    end_reason,
+                    usage or {},
+                    cost_usd,
+                    error,
+                    final_text,
+                    structured_output,
+                )
+            )
             # Shielded: this write must land even if the surrounding task is
             # itself being cancelled (e.g. the caller's own task group is
             # tearing down while this `finally` runs) -- an unfinalized turn

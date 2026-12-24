@@ -174,3 +174,16 @@ def test_turn_defaults_accepts_positive_limits_and_no_hard_cap() -> None:
     d = TurnDefaults(model_silence_timeout_s=1, work_silence_timeout_s=2.5, request_timeout_s=None)
     assert (d.model_silence_timeout_s, d.request_timeout_s) == (1.0, None)
     assert TurnDefaults(request_timeout_s=10).request_timeout_s == 10.0
+
+
+def test_trace_text_is_off_by_default_and_can_be_set(tmp_path: Path) -> None:
+    def config(**extra: bool) -> TradewindConfig:
+        return TradewindConfig(
+            profiles={"default": _profile()},
+            default_profile="default",
+            store=_store_config(tmp_path),
+            **extra,
+        )
+
+    assert config().trace_text is False
+    assert config(trace_text=True).trace_text is True

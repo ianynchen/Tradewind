@@ -125,6 +125,9 @@ class TradewindConfig(BaseModel):
     # Where a `delete` customization decision copies files before removing
     # them. No default: `delete` without it raises ConfigError.
     customization_backup_dir: Path | None = None
+    # Put the text of a turn (prompts, answers, tool input and result, error
+    # text) on its telemetry spans, in the attributes of `TEXT_ATTRIBUTES`.
+    trace_text: bool = False
 
     def model_post_init(self, _context: Any, /) -> None:
         if not self.profiles:
