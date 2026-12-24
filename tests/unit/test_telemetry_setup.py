@@ -331,6 +331,27 @@ telemetry.close()
     assert set(otlp.spans()) == {"turn", "tool: look"}  # the other address still works
 
 
+def test_the_keys_without_the_langfuse_address_are_one_warning_that_names_it(
+    otlp: Address, langfuse: Address
+) -> None:
+    env = otlp_env(otlp.url) | langfuse_env(langfuse.url)
+    del env["LANGFUSE_BASE_URL"]
+    ended = run_program(
+        """
+from telemetry_setup_support import run_turn
+telemetry = setup_telemetry(service_name="app")
+run_turn(trace_text=telemetry.text)
+telemetry.close()
+""",
+        env,
+    )
+    [warning] = warnings_of(ended)
+    assert "LANGFUSE_BASE_URL" in warning
+    assert LANGFUSE_SECRET not in ended.err
+    assert langfuse.requests == []
+    assert set(otlp.spans()) == {"turn", "tool: look"}
+
+
 @pytest.mark.parametrize("langfuse_text", [False, True])
 def test_a_slash_at_the_end_of_an_address_does_no_harm(
     otlp: Address, langfuse: Address, langfuse_text: bool
@@ -467,14 +488,18 @@ def test_the_runbook_example_sends_to_both_addresses(otlp: Address, langfuse: Ad
         'trace.get_tracer("app").start_span("work", attributes={"gen_ai.request.model": "m"}).end()',
     )
 
-    ended = run_program(program, env)
+    ended = run_program(program, env, logging_set=False)
 
     assert set(otlp.spans()) == {"work"}
     assert set(langfuse.spans()) == {"work"}
-    assert [line.body.string_value for line in otlp.lines()] == ["a line of the app"]
+    start = "telemetry: on: traces to OTLP, log lines to OTLP, traces to LangFuse"
+    assert [line.body.string_value for line in otlp.lines()] == [start, "a line of the app"]
     for request in otlp.requests:
         assert request.headers["authorization"] == "Basic MTIzNDU2OmdsY19leGFtcGxl"
     keys = base64.b64encode(b"cm0example0project0id:sk-lf-example").decode()
     for request in langfuse.requests:
         assert request.headers["authorization"] == f"Basic {keys}"
-    assert warnings_of(ended) == ["app WARNING a line of the app"]
+    assert ended.err.splitlines() == [
+        f"INFO:tradewind.adapters.telemetry_setup:{start}",
+        "WARNING:app:a line of the app",
+    ]

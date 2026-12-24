@@ -107,12 +107,10 @@ def _logs_are_set(*, otlp: bool) -> bool:
 
 
 def _langfuse_is_set() -> bool:
-    if not os.environ.get(f"{_LANGFUSE}BASE_URL"):
-        return False
     # The library warns for a key that is not set, but takes an empty one as a key.
-    keys = (f"{_LANGFUSE}PUBLIC_KEY", f"{_LANGFUSE}SECRET_KEY")
-    missing = [name for name in keys if not os.environ.get(name)]
-    if missing:
+    names = (f"{_LANGFUSE}BASE_URL", f"{_LANGFUSE}PUBLIC_KEY", f"{_LANGFUSE}SECRET_KEY")
+    missing = [name for name in names if not os.environ.get(name)]
+    if 0 < len(missing) < len(names):
         _logger.warning("telemetry: nothing goes to LangFuse, not set: %s", ", ".join(missing))
     return not missing
 

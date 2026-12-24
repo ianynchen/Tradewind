@@ -32,8 +32,8 @@ import logging, os, sys
 from opentelemetry import baggage, context, propagate, trace
 from tradewind import setup_telemetry
 from tradewind.domain.errors import ConfigError
-logging.basicConfig(format="%(name)s %(levelname)s %(message)s")
 """
+_LOGGING = 'logging.basicConfig(format="%(name)s %(levelname)s %(message)s")\n'
 
 
 @dataclass(frozen=True)
@@ -138,14 +138,17 @@ def warnings_of(ended: Ended) -> list[str]:
     return [line for line in ended.err.splitlines() if " WARNING " in line or " ERROR " in line]
 
 
-def run_program(code: str, env: dict[str, str], *, without: Sequence[str] = ()) -> Ended:
+def run_program(
+    code: str, env: dict[str, str], *, without: Sequence[str] = (), logging_set: bool = True
+) -> Ended:
     """Run `code` in a new process with no other telemetry variable than those of `env`, and as if
-    the packages `without` were not installed."""
+    the packages `without` were not installed. With `logging_set` false the program sets up `logging`
+    itself."""
     hide = "import sys\n" + "".join(f"sys.modules[{name!r}] = None\n" for name in without)
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("OTEL_", "LANGFUSE_"))}
     here = Path(__file__).parent
     done = subprocess.run(
-        [sys.executable, "-c", hide + _PRELUDE + code],
+        [sys.executable, "-c", hide + _PRELUDE + (_LOGGING if logging_set else "") + code],
         env={**clean, **env, "PYTHONPATH": str(here)},
         capture_output=True,
         text=True,
