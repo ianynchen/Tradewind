@@ -615,7 +615,7 @@ class ToolHost:
         if name == RESULT_TOOL_NAME and self._result_validator is not None:
             # Structural pass-through (05 §2.3): never asks the broker.
             if self._trace is not None:
-                self._trace.counted(name)
+                self._trace.counted(name, arguments)
             return self._submit_result(self._result_validator, arguments)
         if name not in self._tools and name not in self._mcp_targets:
             return ToolOutcome(content=f"unknown tool: {name!r}", is_error=True)
@@ -624,7 +624,7 @@ class ToolHost:
             verdict, reason, _terminate = normalize_decision(decision)
             if verdict == "deny":
                 if self._trace is not None:
-                    self._trace.denied(name)
+                    self._trace.denied(name, arguments)
                 # FR-4.4: the reason reaches the model as the error result.
                 # `terminate` is NOT deliverable on this socket path (no
                 # handle to interrupt from here) -- a recorded Phase-3

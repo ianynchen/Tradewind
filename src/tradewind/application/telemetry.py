@@ -11,6 +11,7 @@ it behind a setting. Errors in this module are logged and never reach the turn.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import time
@@ -107,45 +108,61 @@ class ToolSpan:
 
 class _CallLedger:
     """Which tool calls of the caller already have a span, matched by tool name
-    (the host does not know the engine's call id, and calls of one tool can run
-    at the same time). A `tool_result` item that no span accounts for is a call
-    the engine refused before the handler."""
+    and arguments (the host does not know the engine's call id, and calls of one
+    tool can run at the same time). Arguments are compared with `==`; each match
+    takes one entry, so two calls with equal arguments count as two. A
+    `tool_result` item that no span accounts for is a call the engine refused
+    before the handler."""
 
     def __init__(self) -> None:
-        self._spanned: dict[str, int] = {}  # calls with a span, their result item not yet seen
-        self._host_denials: dict[str, int] = {}  # of those, denied by the host, event not yet seen
-        self._call_names: dict[str, str] = {}  # tool_use id -> name
+        # Calls with a span, their result item not yet seen.
+        self._spanned: list[tuple[str, object]] = []
+        # Of those, denied by the host, their event not yet seen.
+        self._host_denials: list[tuple[str, object]] = []
+        self._calls: dict[str, tuple[str, object]] = {}  # tool_use id -> name, input
 
-    def spanned(self, name: str) -> None:
+    @staticmethod
+    def _keep(arguments: Mapping[str, object]) -> object:
+        """A copy, so a handler that changes its arguments cannot change the match."""
+        try:
+            return copy.deepcopy(dict(arguments))
+        except Exception:
+            return arguments
+
+    @staticmethod
+    def _take(entries: list[tuple[str, object]], entry: tuple[str, object]) -> bool:
+        for index, candidate in enumerate(entries):
+            if candidate == entry:
+                del entries[index]
+                return True
+        return False
+
+    def spanned(self, name: str, arguments: Mapping[str, object]) -> None:
         """A span was made for a call of `name`."""
-        self._spanned[name] = self._spanned.get(name, 0) + 1
+        self._spanned.append((name, self._keep(arguments)))
 
-    def host_denied(self, name: str) -> None:
+    def host_denied(self, name: str, arguments: Mapping[str, object]) -> None:
         """The host made the span of a denied call of `name`."""
-        self.spanned(name)
-        self._host_denials[name] = self._host_denials.get(name, 0) + 1
+        self.spanned(name, arguments)
+        self._host_denials.append((name, self._keep(arguments)))
 
-    def event_denied(self, name: str) -> bool:
-        """A denial event of `name`: True when the host's span does not cover it."""
-        if self._host_denials.get(name, 0) > 0:
-            self._host_denials[name] -= 1
+    def event_denied(self, name: str, arguments: Mapping[str, object]) -> bool:
+        """A denial event: True when the host's span does not cover it."""
+        if self._take(self._host_denials, (name, arguments)):
             return False
-        self.spanned(name)
+        self.spanned(name, arguments)
         return True
 
-    def tool_use(self, call_id: str, name: str) -> None:
-        self._call_names[call_id] = name
+    def tool_use(self, call_id: str, name: str, arguments: Mapping[str, object]) -> None:
+        self._calls[call_id] = (name, self._keep(arguments))
 
     def refused(self, call_id: str, is_error: bool) -> str | None:
         """The result item of a call: the tool's name when no span accounts for an
         error result (the engine refused the call), else None."""
-        name = self._call_names.pop(call_id, None)
-        if name is None:
+        call = self._calls.pop(call_id, None)
+        if call is None or self._take(self._spanned, call):
             return None
-        if self._spanned.get(name, 0) > 0:
-            self._spanned[name] -= 1
-            return None
-        return name if is_error else None
+        return call[0] if is_error else None
 
 
 class TurnTrace:
@@ -203,12 +220,12 @@ class TurnTrace:
             _logger.exception("telemetry: the turn span could not end")
 
     @contextmanager
-    def tool(self, name: str, arguments: Mapping[str, object]) -> Iterator[ToolSpan]:  # noqa: ARG002
+    def tool(self, name: str, arguments: Mapping[str, object]) -> Iterator[ToolSpan]:
         """The span of one call of a caller's tool, current inside the block, a
         child of the turn span. The block's own exception (also a
         `CancelledError`) passes through unchanged and marks the span failed."""
         outcome = ToolSpan()
-        self._ledger.spanned(name)
+        self._ledger.spanned(name, arguments)
         span = self._start_tool(name)
         token = self._attach(span)
         try:
@@ -220,18 +237,18 @@ class TurnTrace:
             self._detach(token)
             self._end_tool(span, outcome.is_error)
 
-    def denied(self, name: str) -> None:
+    def denied(self, name: str, arguments: Mapping[str, object]) -> None:
         """The tool host's own broker denied a call of `name`: one zero-length
         span, and the matching `PermissionRequested` makes none."""
         try:
-            self._ledger.host_denied(name)
+            self._ledger.host_denied(name, arguments)
             self._instant_tool(name, is_error=True, denied=True)
         except Exception:
             _logger.exception("telemetry: a denied tool span could not be made")
 
-    def counted(self, name: str) -> None:
+    def counted(self, name: str, arguments: Mapping[str, object]) -> None:
         """A call of `name` that needs no span (the result tool): its result item makes none."""
-        self._ledger.spanned(name)
+        self._ledger.spanned(name, arguments)
 
     def observe(self, event: Event) -> None:
         """Make the spans that the events of the engine show. A tool of the
@@ -249,7 +266,7 @@ class TurnTrace:
         name = event.tool_name.removeprefix(_CALLER_TOOL_PREFIX)
         if event.verdict != "deny" or not self.caller_tools(name):
             return
-        if self._ledger.event_denied(name):
+        if self._ledger.event_denied(name, cast("Mapping[str, object]", event.tool_input)):
             self._instant_tool(name, is_error=True, denied=True)
 
     def _observe_item(self, event: ItemCompleted) -> None:
@@ -259,7 +276,8 @@ class TurnTrace:
             call_id, name = str(content.get("id")), str(content.get("name"))
             caller_name = self._caller_name(name)
             if caller_name is not None:
-                self._ledger.tool_use(call_id, caller_name)
+                arguments = cast("Mapping[str, object]", content.get("input", {}))
+                self._ledger.tool_use(call_id, caller_name, arguments)
             else:
                 span = self._start_tool(name)
                 if span is not None:

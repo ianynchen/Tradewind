@@ -717,7 +717,9 @@ async def test_one_denied_and_one_allowed_call_of_the_same_tool_at_the_same_time
     allowed = asyncio.create_task(host.call("probe", {}))
     await asyncio.sleep(0)
     denied = await host.call("probe", {"deny": True})
-    turn_trace.observe(PermissionRequested(tool_name="probe", tool_input={}, verdict="deny"))
+    turn_trace.observe(
+        PermissionRequested(tool_name="probe", tool_input={"deny": True}, verdict="deny")
+    )
     release.set()
     await allowed
     turn_trace.end(TurnEnd("completed", "end_turn", {}, None))
@@ -843,7 +845,7 @@ async def test_the_items_of_a_caller_tool_next_to_its_host_call_are_one_span(
 
     async def script(ctx):  # type: ignore[no-untyped-def]
         yield _use("c1", item_name, q=MARKER)
-        await ctx.tools.call("probe", {})
+        await ctx.tools.call("probe", {"q": MARKER})
         yield _result("c1")
 
     await _run_script(
@@ -854,6 +856,96 @@ async def test_the_items_of_a_caller_tool_next_to_its_host_call_are_one_span(
     )
 
     assert [span.name for span in _tool_spans(spans)] == ["tool: probe"]
+
+
+@pytest.mark.parametrize("order", ["refused_first", "good_first", "good_still_running"])
+async def test_one_refused_and_one_good_call_of_the_same_tool_are_two_spans(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+    order: str,
+) -> None:
+    release = asyncio.Event()
+
+    async def handler(*, n: int) -> str:
+        if order == "good_still_running":
+            await release.wait()
+        return f"ok {n}"
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        name = f"{_PREFIX}probe"
+        yield _use("r", name, n=1)
+        yield _use("g", name, n=2)
+        good = asyncio.create_task(ctx.tools.call("probe", {"n": 2}))
+        if order != "good_still_running":
+            await good
+        await asyncio.sleep(0)
+        if order == "good_first":
+            yield _result("g")
+        yield _result("r", is_error=True)
+        release.set()
+        await good
+        if order != "good_first":
+            yield _result("g")
+
+    await _run_script(
+        tmp_path,
+        script,
+        SessionOptions(tools=[_tool("probe", handler)]),
+        backend_class=ClaudeNamedBackend,
+    )
+
+    flags = sorted(_attrs(span)["tradewind.is_error"] for span in _tool_spans(spans))
+    assert flags == [False, True]
+
+
+async def test_a_failed_call_with_nested_arguments_and_numbers_is_one_span(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    async def handler(**_: object) -> str:
+        raise ValueError("boom")
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        # The item has the numbers as floats (a JSON round trip): equal, so one call.
+        yield _use("f", f"{_PREFIX}probe", a={"b": [1, 2.5, {"c": None}]}, n=3.0)
+        await ctx.tools.call("probe", {"a": {"b": [1, 2.5, {"c": None}]}, "n": 3})
+        yield _result("f", is_error=True)
+
+    await _run_script(
+        tmp_path,
+        script,
+        SessionOptions(tools=[_tool("probe", handler)]),
+        backend_class=ClaudeNamedBackend,
+    )
+
+    [tool] = _tool_spans(spans)
+    assert _attrs(tool)["tradewind.is_error"] is True
+
+
+async def test_a_denied_call_next_to_a_refused_call_with_other_arguments_is_two_spans(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    async def handler(**_: object) -> str:
+        raise AssertionError("neither call runs")
+
+    async def script(ctx):  # type: ignore[no-untyped-def]  # noqa: ARG001
+        name = f"{_PREFIX}probe"
+        yield _use("d", name, n=1)
+        yield _use("r", name, n=2)
+        yield PermissionRequested(tool_name="probe", tool_input={"n": 1}, verdict="deny")
+        yield _result("d", is_error=True)
+        yield _result("r", is_error=True)
+
+    await _run_script(
+        tmp_path,
+        script,
+        SessionOptions(tools=[_tool("probe", handler)]),
+        backend_class=ClaudeNamedBackend,
+    )
+
+    denied = sorted(bool(_attrs(span).get("tradewind.denied")) for span in _tool_spans(spans))
+    assert denied == [False, True]
 
 
 async def test_on_claude_a_bare_name_is_the_engines_own_tool_also_when_the_caller_has_the_same(
