@@ -43,9 +43,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the release notes are generated from the PRs merged since the previous tag.
 
 ### Added
+- `setup_telemetry(service_name=, otel_text=, langfuse_text=)` and `Telemetry` (with the extra
+  `tradewind[telemetry]`): an application calls it once to send the spans to an OTLP address (for
+  example Grafana Cloud) and to LangFuse, and with `OTEL_LOGS_EXPORTER=otlp` the log lines to the OTLP
+  address. It uses the standard OpenTelemetry and LangFuse packages and the standard variables, copies
+  the context entries to each span, and removes the keys from `os.environ`. Text goes to an address
+  only with its switch on; the log lines are the exception: with `OTEL_LOGS_EXPORTER=otlp` all lines
+  go out with their text, also with `otel_text=False`. `Telemetry.close(seconds)` ends within `seconds`. Tradewind never calls it.
+  See `docs/RUNBOOK.md` "Telemetry".
 - Telemetry with the OpenTelemetry API (`opentelemetry-api`): one `turn` span for each turn and one
   `tool: <name>` span for each tool call, with tokens, cost (USD), status and end reason. With no
-  SDK set up in the application the spans do nothing. Tradewind never sets up an SDK or an exporter.
+  SDK set up in the application the spans do nothing. `Tradewind` sets up no SDK by itself.
   `TradewindConfig.trace_text` (default false) puts the text of a turn on the spans, only in the
   attributes of `TEXT_ATTRIBUTES`; an application removes those attributes for an exporter that
   must not see text. Each turn also writes one INFO log line `turn ended: <status>` (logger

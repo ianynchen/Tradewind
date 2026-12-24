@@ -1,4 +1,5 @@
-"""The library uses the OpenTelemetry API only; it never sets up an SDK or an exporter."""
+"""The library uses the OpenTelemetry API only. The SDK and the exporters are for the modules
+of `setup_telemetry`, which only an application calls."""
 
 import ast
 from pathlib import Path
@@ -7,6 +8,14 @@ import pytest
 
 _SRC = Path(__file__).resolve().parents[2] / "src"
 _FORBIDDEN = ("opentelemetry.sdk", "opentelemetry.exporter")
+_SETUP = {
+    "telemetry_setup.py",
+    "langfuse_spans.py",
+    "mcp_spans.py",
+    "otlp_logs.py",
+    "otlp_spans.py",
+    "span_text.py",
+}
 
 
 def forbidden_imports(source: str) -> list[str]:
@@ -42,11 +51,11 @@ def test_the_check_lets_the_api_through() -> None:
     )
 
 
-def test_no_module_imports_the_opentelemetry_sdk_or_an_exporter() -> None:
+def test_only_the_setup_imports_the_opentelemetry_sdk_or_an_exporter() -> None:
     # import-linter sees an external package by its root only, so it cannot state this.
     found = {
         path.name: forbidden_imports(path.read_text())
         for path in _SRC.rglob("*.py")
         if forbidden_imports(path.read_text())
     }
-    assert found == {}
+    assert found.keys() == _SETUP

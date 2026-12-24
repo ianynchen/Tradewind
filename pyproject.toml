@@ -22,6 +22,16 @@ dependencies = [
     "opentelemetry-api>=1.44,<2",
 ]
 
+[project.optional-dependencies]
+# What `setup_telemetry` connects. The baggage processor and the log handler have beta versions only.
+telemetry = [
+    "langfuse>=5.3,<6",
+    "opentelemetry-exporter-otlp-proto-http>=1.46,<2",
+    "opentelemetry-instrumentation-logging>=0.67b2,<1",
+    "opentelemetry-processor-baggage>=0.67b2,<1",
+    "opentelemetry-sdk>=1.46,<2",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=7.0",
@@ -31,7 +41,7 @@ dev = [
     "import-linter",
     "langchain-groq>=1.1.3",
     "pre-commit",
-    "opentelemetry-sdk>=1.44,<2",
+    "tradewind[telemetry]",
 ]
 
 [tool.hatch.version]
@@ -368,12 +378,33 @@ source_modules = ["tradewind.domain"]
 forbidden_modules = ["sqlite3", "yoyo", "langchain_anthropic", "claude_agent_sdk", "openai_codex", "cursor_sdk"]
 
 [[tool.importlinter.contracts]]
-# OpenTelemetry is the API only, and in one module: the library never sets up
-# an SDK or an exporter (that is the application's work). import-linter sees an
-# external package only by its root, so `opentelemetry.sdk` cannot be named
+# The spans use the OpenTelemetry API only. The SDK and the exporters are for the
+# modules of `setup_telemetry`, which only an application calls. import-linter
+# sees an external package only by its root, so `opentelemetry.sdk` cannot be named
 # here; tests/architecture/test_no_otel_sdk.py covers it.
-name = "OpenTelemetry only in application.telemetry"
+name = "OpenTelemetry only in the telemetry modules"
 type = "forbidden"
 source_modules = ["tradewind"]
 forbidden_modules = ["opentelemetry"]
-ignore_imports = ["tradewind.application.telemetry -> opentelemetry"]
+ignore_imports = [
+    "tradewind.application.telemetry -> opentelemetry",
+    "tradewind.adapters.telemetry_setup -> opentelemetry",
+    "tradewind.adapters.langfuse_spans -> opentelemetry",
+    "tradewind.adapters.mcp_spans -> opentelemetry",
+    "tradewind.adapters.otlp_logs -> opentelemetry",
+    "tradewind.adapters.otlp_spans -> opentelemetry",
+    "tradewind.adapters.span_text -> opentelemetry",
+]
+
+[[tool.importlinter.contracts]]
+name = "LangFuse only in adapters.langfuse_spans"
+type = "forbidden"
+source_modules = ["tradewind"]
+forbidden_modules = ["langfuse"]
+ignore_imports = ["tradewind.adapters.langfuse_spans -> langfuse"]
+
+[[tool.importlinter.contracts]]
+name = "Tradewind depends on no project of the fleet"
+type = "forbidden"
+source_modules = ["tradewind"]
+forbidden_modules = ["meridian", "sextant", "binnacle", "binnacle_core", "portolan", "waypoint"]

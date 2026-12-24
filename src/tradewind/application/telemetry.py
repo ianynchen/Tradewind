@@ -1,9 +1,10 @@
 """Telemetry of a turn: one OpenTelemetry span for each turn, and one for each
 tool call of the turn.
 
-The only module of Tradewind that imports `opentelemetry` (an import-linter
-contract holds this). It uses the API only: it never sets up an SDK, an
-exporter or a log handler. With no SDK set up the API gives no-op spans.
+It imports the OpenTelemetry API only (an import-linter contract holds
+this, and names the modules of `setup_telemetry` as the other importers): it
+never sets up an SDK, an exporter or a log handler. With no SDK set up the API
+gives no-op spans.
 
 Text (prompt, answer, tool input and result, error text) is put on a span only
 by `TurnTrace._set_text`, only in the attributes of `TEXT_ATTRIBUTES`, and only

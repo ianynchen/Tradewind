@@ -20,6 +20,7 @@ from tradewind.adapters.codex_backend import CodexBackend
 from tradewind.adapters.cursor_backend import CursorBackend
 from tradewind.adapters.langchain_backend import LangchainBackend
 from tradewind.adapters.sqlite_store import SqliteSessionStore
+from tradewind.adapters.telemetry_setup import Telemetry, setup_telemetry
 from tradewind.application import client as _client
 from tradewind.application.client import Session, Tradewind
 from tradewind.application.config import (
@@ -81,10 +82,12 @@ __all__ = [
     "FoundFile",
     "NativeStoreConfig",
     "Session",
+    "Telemetry",
     "ToolHostConfig",
     "Tradewind",
     "TradewindConfig",
     "TurnDefaults",
     "WebAccess",
     "WebMode",
+    "setup_telemetry",
 ]

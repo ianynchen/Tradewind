@@ -22,7 +22,8 @@ Imports no provider SDK and no adapter class (ARCHITECTURE §3.1 R-3).
 ## Configuration object
 
 Tradewind is a library embedded in other packages (meridian first). It therefore
-**never reads files, environment variables, or global state**. The host owns
+**never reads files, environment variables, or global state**
+(the one exception is `setup_telemetry`, which an application calls: FR-13.5). The host owns
 configuration acquisition (its own config system, env, vault) and hands Tradewind
 one validated object. Pydantic v2 models; construction fails loudly on invalid
 config, never at first use.
@@ -68,11 +69,11 @@ Decisions:
 
 | Decision | Choice | Why |
 |---|---|---|
-| Config transport | one object, constructor-injected | Library rule (NFR-5): host owns acquisition; Tradewind owns validation. No `tradewind.toml`, no env reads, no singletons. |
+| Config transport | one object, constructor-injected | Library rule (NFR-5): host owns acquisition; Tradewind owns validation. No `tradewind.toml`, no env reads, no singletons (the one exception: `setup_telemetry`, FR-13.5). |
 | Multiple instances | supported | Two `Tradewind(config)` instances with different stores/profiles may coexist in one process (tests, migrations). No per-instance module-level state; a constant import-time store-factory seam (set once by the package root for layering) is permitted. |
 | Secrets | `SecretStr` / provider callable | Keys never repr into logs; callable supports rotation without reconstructing the client. |
 | Backend-specific knobs | `Profile.backend_options` passthrough | Keeps `TradewindConfig` backend-agnostic; the adapter validates its own dict at startup, not at first turn. Known keys: codex `sandbox`, `approval_policy`; claude `isolated` (0.14, RUNBOOK). |
-| Telemetry | OpenTelemetry API; no SDK set up | The application owns the SDK and the exporter (NFR-5). With none, the spans do nothing. `trace_text` is off by default; see RUNBOOK "Telemetry". |
+| Telemetry | OpenTelemetry API; an SDK only if the application calls `setup_telemetry` | The application owns the SDK and the exporter (NFR-5). With none, the spans do nothing. `setup_telemetry` is the one function that reads the environment (FR-13.5). `trace_text` is off by default; see RUNBOOK "Telemetry". |
 | Observability | `on_event` tap | Host logging/metrics without subclassing; the tap observes the normalized stream and cannot alter it. |
 
 ## Client API
