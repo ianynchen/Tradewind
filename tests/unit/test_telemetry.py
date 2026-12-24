@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import gc
 import json
 import logging
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 from opentelemetry import trace
@@ -24,14 +26,17 @@ from telemetry_support import (  # noqa: F401
 from tradewind.application.client import Tradewind
 from tradewind.application.config import TradewindConfig
 from tradewind.application.telemetry import Tokens, TurnEnd, TurnTrace, tokens
+from tradewind.application.tool_host import RESULT_TOOL_NAME, ToolHost, ToolOutcome
 from tradewind.domain.errors import ConfigError, TurnExecutionFailed, TurnInProgress
-from tradewind.domain.events import Event, TurnStarted
+from tradewind.domain.events import Event, ItemCompleted, PermissionRequested, TurnStarted
 from tradewind.domain.models import (
     ApiKeyAuth,
     BackendName,
     ModelSpec,
+    NormalizedMessage,
     Profile,
     SessionOptions,
+    Tool,
 )
 
 _ID = "33333333-3333-3333-3333-333333333333"
@@ -414,3 +419,528 @@ async def test_turn_end_text_is_not_put_on_the_span(spans: SpanLog) -> None:  # 
     assert span.status.status_code == StatusCode.ERROR
     assert span.status.description is None
     assert span.events == ()
+
+
+# --- tool spans (MERIDIAN-246, task 3) ---
+
+_OTHER_ID = "44444444-4444-4444-4444-444444444444"
+_PREFIX = "mcp__tradewind__"
+
+
+class ScriptBackend(ScriptedBackend):
+    """A backend whose turn is `script(ctx)`: it yields events and calls `ctx.tools`."""
+
+    def __init__(self, profile: Profile, script) -> None:  # type: ignore[no-untyped-def]
+        super().__init__(profile, [])
+        self._script = script
+
+    async def run(self, ctx):  # type: ignore[no-untyped-def]
+        yield TurnStarted(turn_id=ctx.turn_id)
+        self.started.set()
+        async for event in self._script(ctx):
+            yield event
+        yield completed()
+
+
+class CodexNamedBackend(ScriptBackend):
+    """The runner gives `ToolHost` the policy broker for a backend named `codex`."""
+
+    name: ClassVar[BackendName] = "codex"
+
+
+def _tool(name: str, handler) -> Tool:  # type: ignore[no-untyped-def]
+    return Tool(name=name, description=name, input_schema={"type": "object"}, handler=handler)
+
+
+def _tool_spans(spans: SpanLog) -> list[ReadableSpan]:  # noqa: F811
+    return [span for span in spans.finished() if span.name.startswith("tool: ")]
+
+
+def _item(kind: str, **content: object) -> ItemCompleted:
+    role = "tool" if kind == "tool_result" else "assistant"
+    return ItemCompleted(message=NormalizedMessage(role=role, kind=kind, content=content))  # type: ignore[arg-type]
+
+
+def _use(call_id: str, name: str, **arguments: object) -> ItemCompleted:
+    return _item("tool_use", id=call_id, name=name, input=arguments)
+
+
+def _result(call_id: str, *, is_error: bool = False) -> ItemCompleted:
+    return _item("tool_result", tool_use_id=call_id, content=f"out {MARKER}", is_error=is_error)
+
+
+def _child_of(span: ReadableSpan, parent: ReadableSpan) -> bool:
+    return span.parent is not None and span.parent.span_id == parent.context.span_id
+
+
+async def _run_script(tmp_path: Path, script, options=None, *, backend_class=ScriptBackend):  # type: ignore[no-untyped-def]
+    backend = backend_class(_profile(), script)
+    session = await _session(tmp_path, backend, options=options)
+    return await session.run("hi")
+
+
+async def test_a_caller_tool_call_is_one_span_and_current_in_its_handler(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    seen: dict[str, object] = {}
+
+    async def handler(**_: object) -> str:
+        seen["current"] = trace.get_current_span()
+        with trace.get_tracer("app").start_as_current_span("db"):
+            pass
+        return "ok"
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        await ctx.tools.call("probe", {})
+        return
+        yield
+
+    await _run_script(tmp_path, script, SessionOptions(tools=[_tool("probe", handler)]))
+
+    [turn] = spans.turns()
+    [tool] = _tool_spans(spans)
+    [db] = [span for span in spans.finished() if span.name == "db"]
+    assert tool.name == "tool: probe"
+    assert _child_of(tool, turn)
+    assert seen["current"].get_span_context().span_id == tool.context.span_id  # type: ignore[attr-defined]
+    assert _child_of(db, tool)
+    assert _attrs(tool) == {
+        "gen_ai.operation.name": "execute_tool",
+        "gen_ai.tool.name": "probe",
+        "langfuse.observation.type": "tool",
+        "tradewind.is_error": False,
+    }
+    assert tool.end_time <= turn.end_time  # type: ignore[operator]
+
+
+async def test_the_tool_span_is_current_when_the_call_comes_from_a_task_with_no_context(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    seen: list[trace.Span] = []
+
+    async def handler(**_: object) -> str:
+        seen.append(trace.get_current_span())
+        return "ok"
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        # The Claude SDK calls a handler from a task made outside the turn's context.
+        call = asyncio.create_task(ctx.tools.call("probe", {}), context=contextvars.Context())
+        await call
+        return
+        yield
+
+    await _run_script(tmp_path, script, SessionOptions(tools=[_tool("probe", handler)]))
+
+    [turn] = spans.turns()
+    [tool] = _tool_spans(spans)
+    assert _child_of(tool, turn)
+    assert seen[0].get_span_context().span_id == tool.context.span_id
+
+
+async def test_a_handler_that_raises_gives_the_same_outcome_and_an_error_span(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    calls: list[int] = []
+    outcomes: list[ToolOutcome] = []
+
+    async def handler(**_: object) -> str:
+        calls.append(1)
+        raise ValueError(f"bad {MARKER}")
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        outcomes.append(await ctx.tools.call("probe", {}))
+        return
+        yield
+
+    await _run_script(tmp_path, script, SessionOptions(tools=[_tool("probe", handler)]))
+
+    [tool] = _tool_spans(spans)
+    assert outcomes == [ToolOutcome(content=f"bad {MARKER}", is_error=True)]
+    assert calls == [1]
+    assert _attrs(tool)["tradewind.is_error"] is True
+    assert tool.status.status_code == StatusCode.ERROR
+    assert tool.status.description is None
+    assert tool.events == ()
+
+
+async def test_a_cancelled_handler_still_raises_cancelled_error_and_its_span_ends(
+    spans: SpanLog,  # noqa: F811
+) -> None:
+    async def handler(**_: object) -> str:
+        raise asyncio.CancelledError
+
+    turn_trace = TurnTrace(
+        session_id="s", turn_id="t", backend="claude", model=ModelSpec(model="m")
+    )
+    host = ToolHost([_tool("probe", handler)], [], str, trace=turn_trace)
+
+    with pytest.raises(asyncio.CancelledError):
+        await host.call("probe", {})
+    turn_trace.end(TurnEnd("completed", "end_turn", {}, None))
+
+    [tool] = _tool_spans(spans)
+    assert _attrs(tool)["tradewind.is_error"] is True
+
+
+async def test_a_telemetry_error_in_tool_does_not_stop_or_repeat_the_handler(
+    spans: SpanLog,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[int] = []
+
+    async def handler(**_: object) -> str:
+        calls.append(1)
+        return "ok"
+
+    real = trace.get_tracer
+
+    class _Tracer:
+        def __init__(self, tracer: trace.Tracer) -> None:
+            self._tracer = tracer
+
+        def start_span(self, name: str, *args: object, **kwargs: object) -> trace.Span:
+            if name.startswith("tool: "):
+                raise RuntimeError("tracer down")
+            return self._tracer.start_span(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(trace, "get_tracer", lambda *a, **k: _Tracer(real(*a, **k)))
+    turn_trace = TurnTrace(
+        session_id="s", turn_id="t", backend="claude", model=ModelSpec(model="m")
+    )
+    host = ToolHost([_tool("probe", handler)], [], str, trace=turn_trace)
+
+    with caplog.at_level(logging.ERROR, logger="tradewind.application.telemetry"):
+        outcome = await host.call("probe", {})
+    turn_trace.end(TurnEnd("completed", "end_turn", {}, None))
+
+    assert outcome == ToolOutcome(content="ok", is_error=False)
+    assert calls == [1]
+    assert "tracer down" in caplog.text
+    assert _tool_spans(spans) == []
+
+
+class _DenyAll:
+    async def decide(self, tool_name: str, arguments: dict[str, object]) -> str:  # noqa: ARG002
+        return "deny"
+
+
+async def test_a_denied_caller_tool_from_the_event_is_one_zero_length_span(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    async def handler(**_: object) -> str:
+        raise AssertionError("a denied tool must not run")
+
+    async def script(ctx):  # type: ignore[no-untyped-def]  # noqa: ARG001
+        yield _use("c1", f"{_PREFIX}probe", q=MARKER)
+        yield PermissionRequested(tool_name="probe", tool_input={"q": MARKER}, verdict="deny")
+        yield _result("c1", is_error=True)
+
+    await _run_script(tmp_path, script, SessionOptions(tools=[_tool("probe", handler)]))
+
+    [turn] = spans.turns()
+    [tool] = _tool_spans(spans)
+    assert tool.name == "tool: probe"
+    assert _child_of(tool, turn)
+    assert _attrs(tool)["tradewind.denied"] is True
+    assert _attrs(tool)["tradewind.is_error"] is True
+    assert tool.start_time == tool.end_time
+    assert tool.status.status_code == StatusCode.ERROR
+
+
+async def test_a_denial_signalled_by_the_host_broker_and_the_event_is_one_span(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    async def handler(**_: object) -> str:
+        raise AssertionError("a denied tool must not run")
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        # Codex: the shim call reaches `ToolHost` (which denies), then its item arrives.
+        outcome = await ctx.tools.call("probe", {})
+        assert outcome.is_error
+        yield PermissionRequested(tool_name="probe", tool_input={}, verdict="deny")
+        yield _use("c1", "probe")
+        yield _result("c1", is_error=True)
+
+    await _run_script(
+        tmp_path,
+        script,
+        SessionOptions(tools=[_tool("probe", handler)], permission_broker=_DenyAll()),
+        backend_class=CodexNamedBackend,
+    )
+
+    [tool] = _tool_spans(spans)
+    assert _attrs(tool)["tradewind.denied"] is True
+
+
+async def test_one_denied_and_one_allowed_call_of_the_same_tool_at_the_same_time(
+    spans: SpanLog,  # noqa: F811
+) -> None:
+    release = asyncio.Event()
+
+    async def handler(**_: object) -> str:
+        await release.wait()
+        return "ok"
+
+    class _Broker:
+        async def decide(self, tool_name: str, arguments: dict[str, object]) -> str:  # noqa: ARG002
+            return "deny" if arguments.get("deny") else "allow"
+
+    turn_trace = TurnTrace(session_id="s", turn_id="t", backend="codex", model=ModelSpec(model="m"))
+    host = ToolHost([_tool("probe", handler)], [], str, broker=_Broker(), trace=turn_trace)  # type: ignore[arg-type]
+    turn_trace.caller_tools = host.serves
+
+    allowed = asyncio.create_task(host.call("probe", {}))
+    await asyncio.sleep(0)
+    denied = await host.call("probe", {"deny": True})
+    turn_trace.observe(PermissionRequested(tool_name="probe", tool_input={}, verdict="deny"))
+    release.set()
+    await allowed
+    turn_trace.end(TurnEnd("completed", "end_turn", {}, None))
+
+    assert denied.is_error
+    flags = sorted(bool(_attrs(span).get("tradewind.denied")) for span in _tool_spans(spans))
+    assert flags == [False, True]
+
+
+async def test_an_engine_tool_is_one_span_from_its_tool_use_to_its_tool_result(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    async def script(ctx):  # type: ignore[no-untyped-def]  # noqa: ARG001
+        yield _use("a", "Read", path=MARKER)
+        yield _result("a")
+        return
+
+    await _run_script(tmp_path, script)
+
+    [turn] = spans.turns()
+    [tool] = _tool_spans(spans)
+    assert tool.name == "tool: Read"
+    assert _child_of(tool, turn)
+    assert _attrs(tool)["gen_ai.tool.name"] == "Read"
+    assert _attrs(tool)["tradewind.is_error"] is False
+
+
+async def test_two_open_engine_tools_are_matched_by_id_and_one_without_result_ends_with_the_turn(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    async def script(ctx):  # type: ignore[no-untyped-def]  # noqa: ARG001
+        yield _use("a", "Grep")
+        yield _use("b", "Grep")
+        yield _use("c", "Glob")
+        yield _result("b", is_error=True)
+        yield _result("a")
+
+    await _run_script(tmp_path, script)
+
+    [turn] = spans.turns()
+    by_name = sorted(_tool_spans(spans), key=lambda span: (span.name, span.start_time or 0))
+    assert [span.name for span in by_name] == ["tool: Glob", "tool: Grep", "tool: Grep"]
+    glob, first_grep, second_grep = by_name
+    assert _attrs(first_grep)["tradewind.is_error"] is False  # a
+    assert _attrs(second_grep)["tradewind.is_error"] is True  # b
+    for span in by_name:
+        assert _child_of(span, turn)
+        assert span.end_time <= turn.end_time  # type: ignore[operator]
+    assert glob.end_time is not None
+
+
+@pytest.mark.parametrize(
+    ("kind", "content", "is_error"),
+    [
+        (
+            "command_execution",
+            {
+                "command": f"echo {MARKER}",
+                "cwd": f"/{MARKER}",
+                "status": "completed",
+                "exit_code": 0,
+                "output": MARKER,
+            },
+            False,
+        ),
+        (
+            "command_execution",
+            {"command": "x", "cwd": "/", "status": "declined", "exit_code": None, "output": ""},
+            True,
+        ),
+        (
+            "file_change",
+            {
+                "status": "completed",
+                "changes": [{"path": f"{MARKER}.py", "kind": "add", "diff": MARKER}],
+            },
+            False,
+        ),
+        ("file_change", {"status": "failed", "changes": []}, True),
+        (
+            "web_search",
+            {"query": MARKER, "results": None, "action": None, "queries": [MARKER]},
+            False,
+        ),
+    ],
+)
+async def test_each_codex_kind_is_one_zero_length_span_named_by_the_kind(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+    kind: str,
+    content: dict[str, object],
+    is_error: bool,
+) -> None:
+    async def script(ctx):  # type: ignore[no-untyped-def]  # noqa: ARG001
+        yield _item(kind, **content)
+
+    await _run_script(tmp_path, script)
+
+    [turn] = spans.turns()
+    [tool] = _tool_spans(spans)
+    assert tool.name == f"tool: {kind}"
+    assert _attrs(tool)["gen_ai.tool.name"] == kind
+    assert _attrs(tool)["tradewind.is_error"] is is_error
+    assert _child_of(tool, turn)
+    assert tool.start_time == tool.end_time
+    assert all(MARKER not in span.to_json() for span in spans.finished())
+
+
+async def test_the_items_of_a_caller_tool_next_to_its_host_call_are_one_span(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    async def handler(**_: object) -> str:
+        return "ok"
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        # Claude: the handler runs, and the items name the tool with the prefix.
+        yield _use("c1", f"{_PREFIX}probe", q=MARKER)
+        await ctx.tools.call("probe", {})
+        yield _result("c1")
+        # Codex and others: the bare name.
+        yield _use("c2", "probe")
+        await ctx.tools.call("probe", {})
+        yield _result("c2")
+
+    await _run_script(tmp_path, script, SessionOptions(tools=[_tool("probe", handler)]))
+
+    assert [span.name for span in _tool_spans(spans)] == ["tool: probe", "tool: probe"]
+
+
+async def test_the_result_tool_makes_no_span(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        await ctx.tools.call(RESULT_TOOL_NAME, {"a": "x"})
+        yield _use("r", RESULT_TOOL_NAME, a="x")
+        yield _result("r")
+
+    backend = ScriptBackend(_profile(), script)
+    backend.uses_result_tool = True  # type: ignore[misc]
+    session = await _session(tmp_path, backend, options=SessionOptions(output_schema=schema))
+    await session.run("hi")
+
+    assert _tool_spans(spans) == []
+
+
+async def test_two_sessions_at_the_same_time_each_have_their_tool_span_under_their_own_turn(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    gate = asyncio.Event()
+    inside = 0
+    both_inside = asyncio.Event()
+
+    async def handler(**_: object) -> str:
+        nonlocal inside
+        inside += 1
+        if inside == 2:
+            both_inside.set()
+        await both_inside.wait()
+        gate.set()
+        return "ok"
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        await ctx.tools.call("probe", {})
+        return
+        yield
+
+    options = SessionOptions(tools=[_tool("probe", handler)])
+    first = await _session(tmp_path, ScriptBackend(_profile(), script), options=options)
+    second = await first._client.create(_OTHER_ID, options)
+    await asyncio.gather(first.run("hi"), second.run("hi"))
+
+    turns = spans.turns()
+    tools = _tool_spans(spans)
+    assert len(turns) == len(tools) == 2
+    for tool in tools:
+        [own] = [turn for turn in turns if _child_of(tool, turn)]
+        assert own is not None
+    assert {tool.parent.span_id for tool in tools if tool.parent} == {
+        turn.context.span_id for turn in turns
+    }
+
+
+async def test_a_caller_tool_still_running_when_the_turn_is_cancelled_ends_with_the_turn(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    release = asyncio.Event()
+    started = asyncio.Event()
+    orphans: list[asyncio.Task[ToolOutcome]] = []
+
+    async def handler(**_: object) -> str:
+        started.set()
+        await release.wait()
+        return "late"
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        # The SDK's own task runs the call, so cancelling the turn does not reach it.
+        orphans.append(asyncio.create_task(ctx.tools.call("probe", {})))
+        await asyncio.sleep(3600)
+        return
+        yield
+
+    backend = ScriptBackend(_profile(), script)
+    session = await _session(
+        tmp_path, backend, options=SessionOptions(tools=[_tool("probe", handler)])
+    )
+    task = asyncio.create_task(session.run("hi"))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    [turn] = await _ended_turns(spans)
+    [tool] = _tool_spans(spans)
+    assert _child_of(tool, turn)
+    assert tool.end_time <= turn.end_time  # type: ignore[operator]
+
+    release.set()
+    await orphans[0]
+    assert len(_tool_spans(spans)) == 1  # the late return does not end it again
+
+
+async def test_no_tool_text_is_on_any_span(spans: SpanLog, tmp_path: Path) -> None:  # noqa: F811
+    async def handler(**_: object) -> str:
+        return f"result {MARKER}"
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        await ctx.tools.call("probe", {"q": MARKER})
+        yield _use("c", f"{_PREFIX}probe", q=MARKER)
+        yield _result("c")
+        yield _use("e", "Bash", command=f"echo {MARKER}")
+        yield _result("e", is_error=True)
+        yield PermissionRequested(tool_name="probe", tool_input={"q": MARKER}, verdict="deny")
+
+    await _run_script(tmp_path, script, SessionOptions(tools=[_tool("probe", handler)]))
+
+    assert _tool_spans(spans)
+    assert all(MARKER not in span.to_json() for span in spans.finished())

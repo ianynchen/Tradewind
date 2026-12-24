@@ -804,3 +804,30 @@ async def test_stop_socket_force_stops_an_approved_handler_that_never_returns(
 
     assert [r.__dict__.get("tool") for r in caplog.records] == ["hang"]
     assert not socket_path.exists()
+
+
+# --- tool spans (MERIDIAN-246, task 3) ---
+
+
+async def test_a_host_without_a_trace_calls_its_handler_and_makes_no_span() -> None:
+    async def handler(**_: object) -> str:
+        return "ok"
+
+    tool = Tool(name="probe", description="p", input_schema={"type": "object"}, handler=handler)
+    host = ToolHost([tool], [], _resolve_ref_raises, trace=None)
+
+    assert await host.call("probe", {}) == ToolOutcome(content="ok", is_error=False)
+
+
+async def test_serves_names_a_caller_tool_and_the_result_tool_only() -> None:
+    async def handler(**_: object) -> str:
+        return "ok"
+
+    tool = Tool(name="probe", description="p", input_schema={"type": "object"}, handler=handler)
+    plain = ToolHost([tool], [], _resolve_ref_raises)
+    with_result = ToolHost([tool], [], _resolve_ref_raises, result_schema={"type": "object"})
+
+    assert plain.serves("probe")
+    assert not plain.serves("Bash")
+    assert not plain.serves(RESULT_TOOL_NAME)
+    assert with_result.serves(RESULT_TOOL_NAME)

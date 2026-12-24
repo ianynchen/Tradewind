@@ -673,7 +673,8 @@ class TurnRunner:
             await watch.interrupting(_INTERRUPT_GRACE_S)
         await backend.interrupt(session_id)
 
-    def _tap(self, event: Event, turn_id: str) -> None:
+    def _tap(self, event: Event, turn_id: str, turn_trace: TurnTrace) -> None:
+        turn_trace.observe(event)
         on_event = self._config.on_event
         if on_event is None:
             return
@@ -798,7 +799,7 @@ class TurnRunner:
                     await anyio.to_thread.run_sync(
                         self._store.append_message, session_id, turn_id, gate_event.message
                     )
-                self._tap(gate_event, turn_id)
+                self._tap(gate_event, turn_id, turn_trace)
             return drained
 
         timed_out = [False]
@@ -972,7 +973,9 @@ class TurnRunner:
                 socket_dir=self._config.tool_host.socket_dir,
                 broker=tool_host_broker,
                 result_schema=output_schema if uses_result_tool else None,
+                trace=turn_trace,
             ) as tool_host:
+                turn_trace.caller_tools = tool_host.serves
                 # The prompt is this turn's own input, not something a
                 # backend "completes" as an `ItemCompleted` event, so
                 # nothing else mirrors it -- the runner writes it directly,
@@ -1196,7 +1199,7 @@ class TurnRunner:
                                 # notice still reaches the stream, once,
                                 # before the terminal.
                                 notice, pending_notice = pending_notice, None
-                                self._tap(notice, turn_id)
+                                self._tap(notice, turn_id, turn_trace)
                                 yield notice
                             if isinstance(event, ItemCompleted):
                                 await anyio.to_thread.run_sync(
@@ -1230,13 +1233,13 @@ class TurnRunner:
                                     # then kills).
                                     held_terminal = event
                                     continue
-                            self._tap(event, turn_id)
+                            self._tap(event, turn_id, turn_trace)
                             yield event
                             if isinstance(event, TurnStarted) and pending_notice is not None:
                                 # Stored when it was made (above); tapped
                                 # here, in stream order.
                                 notice, pending_notice = pending_notice, None
-                                self._tap(notice, turn_id)
+                                self._tap(notice, turn_id, turn_trace)
                                 yield notice
 
                     await stop_supervisor()
@@ -1257,7 +1260,7 @@ class TurnRunner:
                         for gate_event in await drain_gate_events():
                             yield gate_event
                     if held_terminal is not None:
-                        self._tap(held_terminal, turn_id)
+                        self._tap(held_terminal, turn_id, turn_trace)
                         yield held_terminal
 
                 if terminal_status is None:
@@ -1269,7 +1272,7 @@ class TurnRunner:
                         # 06 §3: no `TurnStarted` came (a stop during the
                         # delete, or a backend that ended without one).
                         notice, pending_notice = pending_notice, None
-                        self._tap(notice, turn_id)
+                        self._tap(notice, turn_id, turn_trace)
                         yield notice
                     # The backend's iterator ended with neither TurnCompleted
                     # nor TurnFailed -- per `Backend.run`'s contract, this
@@ -1294,7 +1297,7 @@ class TurnRunner:
                         if interrupted
                         else TurnFailed(turn_id=turn_id, error=cast(str, error))
                     )
-                    self._tap(synthesized, turn_id)
+                    self._tap(synthesized, turn_id, turn_trace)
                     yield synthesized
 
                 # Native-id rehome (task-11 brief; scoped per-session, fix

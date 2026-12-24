@@ -1,4 +1,5 @@
-"""Telemetry of a turn: one OpenTelemetry span for each turn.
+"""Telemetry of a turn: one OpenTelemetry span for each turn, and one for each
+tool call of the turn.
 
 The only module of Tradewind that imports `opentelemetry` (an import-linter
 contract holds this). It uses the API only: it never sets up an SDK, an
@@ -12,19 +13,29 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.metadata import version
+from typing import cast
 
-from opentelemetry import trace
+from opentelemetry import context, trace
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.types import AttributeValue
 
+from tradewind.domain.events import Event, ItemCompleted, PermissionRequested
 from tradewind.domain.models import EndReason, ModelSpec, TurnStatus
 
 _logger = logging.getLogger(__name__)
 
 _PROVIDERS = {"claude": "anthropic", "codex": "openai"}
+
+# Claude names a caller's tool `mcp__<server>__<name>`; Codex and the others use the bare name.
+_CALLER_TOOL_PREFIX = "mcp__tradewind__"
+# Codex items that are one tool call each, and the status that means the call failed.
+_ONE_ITEM_TOOLS = frozenset({"command_execution", "file_change", "web_search"})
+_FAILED_STATUSES = frozenset({"failed", "declined"})
 
 
 @dataclass(frozen=True)
@@ -81,14 +92,39 @@ def tokens(usage: Mapping[str, object]) -> Tokens:
     )
 
 
+class ToolSpan:
+    """The outcome of one tool call, told to its span by the tool host. Holds no
+    OpenTelemetry object: `TurnTrace.tool` puts it on the span when the call
+    ends. `content` is text, so it is not kept here."""
+
+    def __init__(self) -> None:
+        self.is_error: bool | None = None
+
+    def result(self, content: str, is_error: bool) -> None:  # noqa: ARG002
+        """Record that the call returned, with `is_error` its error flag."""
+        self.is_error = is_error
+
+
 class TurnTrace:
-    """The span of one turn. Never raises: each method logs its own error, and a
-    trace that failed to start does nothing later. The span is a child of the
-    caller's current span and is never made current, so it cannot leak into the
-    caller's context across a `yield` of the turn runner."""
+    """The span of one turn, and of each tool call in it. Never raises: each
+    method logs its own error, and a trace that failed to start does nothing
+    later. The turn span is a child of the caller's current span and is never
+    made current, so it cannot leak into the caller's context across a `yield`
+    of the turn runner. A tool span is current only inside `tool()`.
+
+    `caller_tools(name)` tells whether the tool host serves `name`: the host
+    makes the span of such a call, so `observe` leaves its items alone."""
 
     def __init__(self, *, session_id: str, turn_id: str, backend: str, model: ModelSpec) -> None:
+        self.caller_tools: Callable[[str], bool] = lambda _name: False
         self._span: trace.Span | None = None
+        self._tracer: trace.Tracer | None = None
+        # Every tool span not yet ended; the turn ends them before its own span.
+        self._open_tools: set[trace.Span] = set()
+        self._engine_tools: dict[str, trace.Span] = {}  # by tool_use id
+        self._caller_call_ids: set[str] = set()
+        # Denials the tool host already made a span for, waiting for their event.
+        self._host_denials: dict[str, int] = {}
         try:
             attributes: dict[str, AttributeValue] = {
                 "gen_ai.operation.name": "invoke_agent",
@@ -101,8 +137,8 @@ class TurnTrace:
             }
             if model.effort is not None:
                 attributes["tradewind.effort"] = model.effort
-            tracer = trace.get_tracer("tradewind", version("tradewind"))
-            self._span = tracer.start_span("turn", attributes=attributes)
+            self._tracer = trace.get_tracer("tradewind", version("tradewind"))
+            self._span = self._tracer.start_span("turn", attributes=attributes)
         except Exception:
             _logger.exception("telemetry: the turn span could not start")
 
@@ -113,6 +149,8 @@ class TurnTrace:
             return
         try:
             try:
+                for tool_span in list(self._open_tools):
+                    self._end_tool(tool_span, None)
                 span.set_attributes(_end_attributes(end))
                 if end.status == "failed":
                     span.set_status(StatusCode.ERROR)  # no description: it could be text
@@ -120,6 +158,143 @@ class TurnTrace:
                 span.end()
         except Exception:
             _logger.exception("telemetry: the turn span could not end")
+
+    @contextmanager
+    def tool(self, name: str, arguments: Mapping[str, object]) -> Iterator[ToolSpan]:  # noqa: ARG002
+        """The span of one call of a caller's tool, current inside the block, a
+        child of the turn span. The block's own exception (also a
+        `CancelledError`) passes through unchanged and marks the span failed."""
+        outcome = ToolSpan()
+        span = self._start_tool(name)
+        token = self._attach(span)
+        try:
+            yield outcome
+        except BaseException:
+            outcome.is_error = True
+            raise
+        finally:
+            self._detach(token)
+            self._end_tool(span, outcome.is_error)
+
+    def denied(self, name: str) -> None:
+        """The tool host's own broker denied a call of `name`: one zero-length
+        span, and the matching `PermissionRequested` makes none."""
+        try:
+            self._host_denials[name] = self._host_denials.get(name, 0) + 1
+            self._instant_tool(name, is_error=True, denied=True)
+        except Exception:
+            _logger.exception("telemetry: a denied tool span could not be made")
+
+    def observe(self, event: Event) -> None:
+        """Make the spans that the events of the engine show. A tool of the
+        caller is left to `tool()` and `denied()`, except a denial the host did
+        not see (it has no broker for most backends)."""
+        try:
+            if isinstance(event, PermissionRequested):  # type: ignore[misc]  # its input is Any
+                self._observe_denial(event)
+            elif isinstance(event, ItemCompleted):
+                self._observe_item(event)
+        except Exception:
+            _logger.exception("telemetry: an event could not be observed")
+
+    def _observe_denial(self, event: PermissionRequested) -> None:
+        name = event.tool_name.removeprefix(_CALLER_TOOL_PREFIX)
+        if event.verdict != "deny" or not self.caller_tools(name):
+            return
+        if self._host_denials.get(name, 0) > 0:
+            self._host_denials[name] -= 1
+            return
+        self._instant_tool(name, is_error=True, denied=True)
+
+    def _observe_item(self, event: ItemCompleted) -> None:
+        message = event.message
+        content = cast("Mapping[str, object]", message.content)
+        if message.kind == "tool_use":
+            call_id, name = str(content.get("id")), str(content.get("name"))
+            name = name.removeprefix(_CALLER_TOOL_PREFIX)
+            if self.caller_tools(name):
+                self._caller_call_ids.add(call_id)
+            else:
+                span = self._start_tool(name)
+                if span is not None:
+                    self._engine_tools[call_id] = span
+        elif message.kind == "tool_result":
+            call_id = str(content.get("tool_use_id"))
+            self._caller_call_ids.discard(call_id)
+            span = self._engine_tools.pop(call_id, None)
+            if span is not None:
+                self._end_tool(span, bool(content.get("is_error")))
+        elif message.kind in _ONE_ITEM_TOOLS:
+            failed = content.get("status") in _FAILED_STATUSES
+            self._instant_tool(message.kind, is_error=failed)
+
+    def _start_tool(self, name: str, at: int | None = None) -> trace.Span | None:
+        """Start a tool span (at `at` ns, else now) under the turn span; None when
+        there is no turn span or on an error."""
+        try:
+            if self._span is None or self._tracer is None:
+                return None
+            span = self._tracer.start_span(
+                f"tool: {name}",
+                context=trace.set_span_in_context(self._span),
+                attributes={
+                    "gen_ai.operation.name": "execute_tool",
+                    "gen_ai.tool.name": name,
+                    "langfuse.observation.type": "tool",
+                },
+                start_time=at,
+            )
+            self._open_tools.add(span)
+            return span
+        except Exception:
+            _logger.exception("telemetry: a tool span could not start")
+            return None
+
+    def _end_tool(
+        self, span: trace.Span | None, is_error: bool | None, at: int | None = None
+    ) -> None:
+        """End a tool span once; later calls (the turn ended it first) do nothing."""
+        if span is None or span not in self._open_tools:
+            return
+        self._open_tools.discard(span)
+        try:
+            try:
+                if is_error is not None:
+                    span.set_attribute("tradewind.is_error", is_error)
+                    if is_error:
+                        span.set_status(StatusCode.ERROR)  # no description: it could be text
+            finally:
+                span.end(end_time=at)
+        except Exception:
+            _logger.exception("telemetry: a tool span could not end")
+
+    def _instant_tool(self, name: str, *, is_error: bool, denied: bool = False) -> None:
+        now = time.time_ns()
+        span = self._start_tool(name, now)
+        if span is None:
+            return
+        if denied:
+            span.set_attribute("tradewind.denied", True)
+        self._end_tool(span, is_error, now)
+
+    @staticmethod
+    def _attach(span: trace.Span | None) -> object | None:
+        if span is None:
+            return None
+        try:
+            return context.attach(trace.set_span_in_context(span))
+        except Exception:
+            _logger.exception("telemetry: a tool span could not be made current")
+            return None
+
+    @staticmethod
+    def _detach(token: object | None) -> None:
+        if token is None:
+            return
+        try:
+            context.detach(token)  # type: ignore[arg-type]
+        except Exception:
+            _logger.exception("telemetry: a tool span could not be released")
 
 
 def _end_attributes(end: TurnEnd) -> dict[str, AttributeValue]:
