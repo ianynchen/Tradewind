@@ -86,6 +86,7 @@ from tradewind.domain.models import (
     StoredMessage,
     Tool,
     TurnResult,
+    timeout_notice,
 )
 from tradewind.domain.policy import Action, Matcher, Rule
 from tradewind.domain.supervision import Limits
@@ -3230,18 +3231,108 @@ async def test_a_break_at_turn_completed_still_saves_the_total(tmp_path: Path) -
     assert (await tw.usage(_VALID_ID)).cost_usd == pytest.approx(0.011)
 
 
-async def test_a_break_with_a_new_native_id_saves_no_total(tmp_path: Path) -> None:
+async def test_a_break_with_a_new_native_id_writes_nothing(tmp_path: Path) -> None:
     profile = _profile(backend="claude")
     tw = Tradewind(_config(tmp_path, profile))
     tw._backends["default"] = _RunningCostBackend(
-        profile, NativeStoreConfig(), [(0.010, "n1"), (0.004, "n2"), (0.020, "n3")]
+        profile, NativeStoreConfig(), [(0.010, "n1"), (0.004, "n2"), (0.0105, "n1")]
     )
     session = await tw.create(_VALID_ID, SessionOptions())
     await session.run("p1")
     await _stream_until_completed(session, "p2")
+    row = await anyio.to_thread.run_sync(tw._store.get_session, _VALID_ID)
+    assert row is not None
+    assert row.native_session_id == "n1"
+    assert row.native_meta == {"cost_total_usd": 0.010}
+
     third = await session.run("p3")
 
-    assert third.cost_usd == pytest.approx(0.020)
+    # The row still held n1, so turn 3 resumed it with its old total.
+    assert third.cost_usd == pytest.approx(0.0005)
+
+
+async def test_a_failed_rehome_saves_no_total(tmp_path: Path) -> None:
+    profile = _profile(backend="claude")
+    tw = Tradewind(_config(tmp_path, profile))
+    tw._backends["default"] = _RunningCostBackend(
+        profile, NativeStoreConfig(), [(0.010, "n1"), (0.012, "n2")]
+    )
+    session = await tw.create(_VALID_ID, SessionOptions())
+    real = tw._store.rehome_native
+
+    def boom(*_a: object) -> None:
+        raise RuntimeError("locked")
+
+    tw._store.rehome_native = boom  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        await session.run("p1")
+    tw._store.rehome_native = real  # type: ignore[method-assign]
+
+    second = await session.run("p2")
+
+    assert second.cost_usd == pytest.approx(0.012)
+
+
+async def test_a_cancel_during_the_total_write_still_finalizes_and_frees_the_session(
+    tmp_path: Path,
+) -> None:
+    profile = _profile(backend="claude")
+    tw = Tradewind(_config(tmp_path, profile))
+    tw._backends["default"] = _RunningCostBackend(
+        profile, NativeStoreConfig(), [(0.010, "n1"), (0.0105, "n1")]
+    )
+    session = await tw.create(_VALID_ID, SessionOptions())
+    real = tw._store.set_native_meta
+    loop = asyncio.get_running_loop()
+    task: list[asyncio.Task[object]] = []
+
+    def slow(*args: Any) -> None:
+        loop.call_soon_threadsafe(task[0].cancel)
+        import time
+
+        time.sleep(0.1)
+        real(*args)
+
+    tw._store.set_native_meta = slow  # type: ignore[method-assign]
+    task.append(asyncio.ensure_future(session.run("p1")))
+    with pytest.raises(asyncio.CancelledError):
+        await task[0]
+    await asyncio.sleep(0.2)
+    tw._store.set_native_meta = real  # type: ignore[method-assign]
+
+    statuses = await anyio.to_thread.run_sync(_turn_statuses, tw._store, _VALID_ID)
+    assert statuses == ["completed"]
+    second = await session.run("p2")
+    assert second.status == "completed"
+
+
+async def test_a_break_at_a_notice_before_the_cost_saves_no_total(tmp_path: Path) -> None:
+    profile = _profile(backend="claude")
+    tw = Tradewind(_config(tmp_path, profile))
+
+    class _Noticing(_RunningCostBackend):
+        async def run(self, ctx: TurnContext) -> AsyncIterator[Event]:
+            total, native_id = self._turns.pop(0)
+            yield TurnStarted(turn_id=ctx.turn_id)
+            self._native_ids[ctx.session.session_id] = cast(str, native_id)
+            if len(self._turns) == 1:
+                ctx.policy._emit(
+                    ItemCompleted(message=timeout_notice(limit="x", value=1.0, elapsed=1.0))
+                )
+            yield _completed_with({}, total)
+
+    tw._backends["default"] = _Noticing(
+        profile, NativeStoreConfig(), [(0.010, "n1"), (0.0105, "n1"), (0.011, "n1")]
+    )
+    session = await tw.create(_VALID_ID, SessionOptions())
+    await session.run("p1")
+    async with aclosing(session.stream("p2")) as events:
+        async for event in events:
+            if isinstance(event, ItemCompleted):
+                break
+    await session.run("p3")
+
+    assert (await tw.usage(_VALID_ID)).cost_usd == pytest.approx(0.011)
 
 
 async def test_a_cancelled_consumer_after_turn_completed_still_saves_the_total(
