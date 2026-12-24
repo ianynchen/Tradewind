@@ -624,7 +624,7 @@ class ToolHost:
             verdict, reason, _terminate = normalize_decision(decision)
             if verdict == "deny":
                 if self._trace is not None:
-                    self._trace.denied(name, arguments)
+                    self._trace.denied(name, arguments, reason or "permission denied")
                 # FR-4.4: the reason reaches the model as the error result.
                 # `terminate` is NOT deliverable on this socket path (no
                 # handle to interrupt from here) -- a recorded Phase-3

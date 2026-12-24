@@ -1436,7 +1436,7 @@ async def test_a_refused_call_has_its_input_and_the_result_as_output(
     assert _attrs(tool)[_OUT] == f"out {MARKER}"
 
 
-async def test_a_call_denied_by_the_event_has_its_input_and_no_output(
+async def test_a_call_denied_by_the_event_has_its_input_and_the_reason_as_output(
     spans: SpanLog,  # noqa: F811
     tmp_path: Path,
 ) -> None:
@@ -1445,7 +1445,9 @@ async def test_a_call_denied_by_the_event_has_its_input_and_no_output(
 
     async def event_script(ctx):  # type: ignore[no-untyped-def]  # noqa: ARG001
         yield _use("c1", f"{_PREFIX}probe", q="x")
-        yield PermissionRequested(tool_name="probe", tool_input={"q": "x"}, verdict="deny")
+        yield PermissionRequested(
+            tool_name="probe", tool_input={"q": "x"}, verdict="deny", reason="no shell"
+        )
         yield _result("c1", is_error=True)
 
     await _run_script(
@@ -1458,10 +1460,10 @@ async def test_a_call_denied_by_the_event_has_its_input_and_no_output(
 
     [tool] = _tool_spans(spans)
     assert _attrs(tool)[_IN] == '{"q": "x"}'
-    assert _OUT not in _attrs(tool)
+    assert _attrs(tool)[_OUT] == "no shell"
 
 
-async def test_a_call_denied_by_the_host_has_its_input_and_no_output(
+async def test_a_call_denied_by_the_host_has_its_input_and_the_default_reason_as_output(
     spans: SpanLog,  # noqa: F811
     tmp_path: Path,
 ) -> None:
@@ -1483,7 +1485,7 @@ async def test_a_call_denied_by_the_host_has_its_input_and_no_output(
 
     [tool] = _tool_spans(spans)
     assert _attrs(tool)[_IN] == '{"q": "y"}'
-    assert _OUT not in _attrs(tool)
+    assert _attrs(tool)[_OUT] == "permission denied"
 
 
 @pytest.mark.parametrize(
@@ -1574,15 +1576,18 @@ async def test_the_marker_in_every_text_field_is_only_in_the_text_attributes(
         assert span.status.description is None
 
 
-async def test_with_the_setting_off_no_json_is_built(
+async def test_with_the_setting_off_no_json_is_built_and_no_text_is_on_a_span(
     spans: SpanLog,  # noqa: F811
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def no_json(*_args: object, **_kw: object) -> str:
-        raise AssertionError("JSON was built with the setting off")
+    calls: list[object] = []
 
-    monkeypatch.setattr("tradewind.application.telemetry.json", SimpleNamespace(dumps=no_json))
+    def record(value: object, **kw: object) -> str:
+        calls.append(value)
+        return json.dumps(value, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("tradewind.application.telemetry.json", SimpleNamespace(dumps=record))
 
     async def script(ctx):  # type: ignore[no-untyped-def]  # noqa: ARG001
         yield _use("a", "Read", path="/f")
@@ -1590,4 +1595,77 @@ async def test_with_the_setting_off_no_json_is_built(
 
     await _run_script(tmp_path, script)
 
-    assert _IN not in _attrs(_tool_spans(spans)[0])
+    assert calls == []
+    assert len(spans.finished()) == 2
+    assert all(not TEXT_ATTRIBUTES & set(_attrs(span)) for span in spans.finished())
+
+
+async def test_a_lone_surrogate_does_not_cost_the_attribute(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    async def script(ctx):  # type: ignore[no-untyped-def]  # noqa: ARG001
+        yield _use("a", "Read", path="x\ud800y")
+        yield _item("tool_result", tool_use_id="a", content="a\ud800b", is_error=False)
+
+    await _run_script(tmp_path, script, trace_text=True)
+
+    [tool] = _tool_spans(spans)
+    assert _attrs(tool)[_IN] == '{"path": "x?y"}'
+    assert _attrs(tool)[_OUT] == "a?b"
+    for value in _attrs(tool).values():
+        str(value).encode("utf-8")
+
+
+async def test_an_error_while_the_text_is_made_costs_only_that_text(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    runs: list[int] = []
+
+    async def handler(**_: object) -> str:
+        runs.append(1)
+        return "fine"
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        circular: dict[str, object] = {}
+        circular["self"] = circular
+        outcome = await ctx.tools.call("probe", {"q": circular})
+        assert outcome.content == "fine"
+        return
+        yield
+
+    with caplog.at_level(logging.ERROR, logger="tradewind.application.telemetry"):
+        result = await _run_script(
+            tmp_path, script, SessionOptions(tools=[_tool("probe", handler)]), trace_text=True
+        )
+
+    [tool] = _tool_spans(spans)
+    assert result.status == "completed"
+    assert runs == [1]
+    assert _IN not in _attrs(tool)
+    assert _attrs(tool)[_OUT] == "fine"
+    assert len(spans.turns()) == 1
+    assert "text could not be put on a span" in caplog.text
+
+
+async def test_a_turn_that_fails_before_its_backend_runs_still_has_its_input(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    class BrokenVersion(ScriptedBackend):
+        def engine_version(self) -> str:
+            raise RuntimeError("no engine")
+
+    session = await _session(
+        tmp_path,
+        BrokenVersion(_profile(), []),
+        options=SessionOptions(system_prompt="rules"),
+        trace_text=True,
+    )
+    with pytest.raises(RuntimeError):
+        await session.run("early")
+
+    [turn] = spans.turns()
+    assert _attrs(turn)[_IN] == '{"system_prompt": "rules", "prompt": "early"}'

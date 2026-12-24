@@ -362,7 +362,7 @@ also has a zero-length span.
 `TradewindConfig.trace_text` is false by default: no text is on any span. When true, the text is
 put only in the attributes of `tradewind.TEXT_ATTRIBUTES`:
 `langfuse.observation.input` (system prompt and prompt of a turn; input of a tool),
-`langfuse.observation.output` (answer or structured output; result of a tool) and
+`langfuse.observation.output` (answer or structured output; result of a tool, or the reason of a denied call) and
 `tradewind.error` (error text of a failed turn). To send no text to one exporter while another
 gets it, wrap that exporter and remove those keys before export:
 

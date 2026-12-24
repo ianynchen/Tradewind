@@ -246,7 +246,8 @@ class TurnTrace:
         try:
             value = make()
             if value is not None:
-                span.set_attribute(key, value)
+                # A lone surrogate would make the exporter drop the whole attribute.
+                span.set_attribute(key, value.encode("utf-8", "replace").decode())
         except Exception:
             _logger.exception("telemetry: text could not be put on a span")
 
@@ -300,12 +301,13 @@ class TurnTrace:
             self._detach(token)
             self._end_tool(span, outcome.is_error, text_out=outcome.content)
 
-    def denied(self, name: str, arguments: Mapping[str, object]) -> None:
-        """The tool host's own broker denied a call of `name`: one zero-length
-        span, and the matching `PermissionRequested` makes none."""
+    def denied(self, name: str, arguments: Mapping[str, object], reason: str) -> None:
+        """The tool host's own broker denied a call of `name`, and the model got
+        `reason`: one zero-length span, and the matching `PermissionRequested`
+        makes none."""
         try:
             self._ledger.host_denied(name, arguments)
-            self._instant_tool(name, is_error=True, denied=True, text_in=arguments)
+            self._instant_tool(name, is_error=True, denied=True, text_in=arguments, text_out=reason)
         except Exception:
             _logger.exception("telemetry: a denied tool span could not be made")
 
@@ -331,7 +333,13 @@ class TurnTrace:
             return
         arguments = cast("Mapping[str, object]", event.tool_input)
         if self._ledger.event_denied(name, arguments):
-            self._instant_tool(name, is_error=True, denied=True, text_in=arguments)
+            self._instant_tool(
+                name,
+                is_error=True,
+                denied=True,
+                text_in=arguments,
+                text_out=event.reason or "permission denied",
+            )
 
     def _observe_item(self, event: ItemCompleted) -> None:
         message = event.message

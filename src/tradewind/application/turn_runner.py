@@ -792,6 +792,8 @@ class TurnRunner:
             model=model_spec,
             trace_text=self._config.trace_text,
         )
+        # At the start, so a turn that fails early has its input too.
+        turn_trace.input(_effective_system_prompt(session_row, overrides), prompt)
 
         terminal_status: TurnStatus | None = None
         end_reason: EndReason | None = None
@@ -936,7 +938,6 @@ class TurnRunner:
                     last_turn_usage = finished[-1].usage
                     last_turn_id = finished[-1].turn_id
             effective_system_prompt = _effective_system_prompt(session_row, overrides)
-            turn_trace.input(effective_system_prompt, prompt)
             if (
                 session_row.native_session_id is not None
                 and backend.capabilities().supports_transcript_read
