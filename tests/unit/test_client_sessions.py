@@ -93,6 +93,9 @@ class _SpyStore(SessionStorePort):
     def rehome_native(self, session_id, backend, native_session_id):
         raise NotImplementedError
 
+    def set_native_meta(self, session_id, meta):
+        raise NotImplementedError
+
     def begin_turn(self, session_id, turn_id, native_turn_id):
         raise NotImplementedError
 

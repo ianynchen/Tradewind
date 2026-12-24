@@ -98,7 +98,8 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from contextlib import aclosing
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
@@ -1173,6 +1174,8 @@ class ClaudeBackend(Backend):
             # 08: the CLI's file and shell tools, Bash in its sandbox, every
             # call through the gate.
             supports_builtin_tools=True,
+            # The SDK's `total_cost_usd` is the native session's running total.
+            reports_running_cost=True,
         )
 
     def floor_rules(self) -> list[Rule]:
@@ -1366,8 +1369,11 @@ class ClaudeBackend(Backend):
             # Before `TurnStarted`: an API key would sit in the shell's
             # environment, and a command there could read it.
             raise Unsupported("built-in tools need a subscription profile on the claude backend")
-        async for event in self._run_turn(ctx):
-            yield event
+        # `aclosing`: an abandoned `run()` closes `_run_turn` (its cleanup, such
+        # as the engine interrupt) at once, not when the event loop gets to it.
+        async with aclosing(cast("AsyncGenerator[Event]", self._run_turn(ctx))) as events:
+            async for event in events:
+                yield event
 
     async def _run_turn(self, ctx: TurnContext) -> AsyncIterator[Event]:
         yield TurnStarted(turn_id=ctx.turn_id)

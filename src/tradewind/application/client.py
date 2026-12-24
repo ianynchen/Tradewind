@@ -32,7 +32,8 @@ overridden) factory.
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
@@ -169,11 +170,19 @@ class Session:
         **overrides: object,
     ) -> TurnResult:
         result: TurnResult | None = None
-        async for event in self.stream(prompt, customizations=customizations, **overrides):
-            if isinstance(event, TurnCompleted):
-                result = event.result
-            elif isinstance(event, TurnFailed):
-                raise TurnExecutionFailed(event.error)
+        # `aclosing`: the turn is finalized before `run()` raises, not when the
+        # event loop later closes the abandoned generator.
+        # (`execute` is an async generator; the port types it as an iterator.)
+        stream = cast(
+            "AsyncGenerator[Event]",
+            self.stream(prompt, customizations=customizations, **overrides),
+        )
+        async with aclosing(stream) as events:
+            async for event in events:
+                if isinstance(event, TurnCompleted):
+                    result = event.result
+                elif isinstance(event, TurnFailed):
+                    raise TurnExecutionFailed(event.error)
         if result is None:
             # Unreachable in practice: TurnRunner.execute always yields one
             # of the two events above before its stream ends. Fails loud

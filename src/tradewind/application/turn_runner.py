@@ -44,6 +44,7 @@ from tradewind.application.process_report import (
     report_event,
 )
 from tradewind.application.resume import ResumePlanner
+from tradewind.application.session_cost import COST_TOTAL_KEY, turn_cost
 from tradewind.application.supervisor import WorkSupervisor
 from tradewind.application.telemetry import TurnEnd, TurnTrace, tokens
 from tradewind.application.tool_host import RESULT_TOOL_NAME, SHIM_MODULE, ToolHost
@@ -836,6 +837,14 @@ class TurnRunner:
         timed_out = [False]
         usage: dict[str, object] | None = None
         cost_usd: float | None = None
+        # The running total of a backend that reports one (Claude): saved in
+        # `native_meta` after the turn, so the next turn can take the difference.
+        cost_total: float | None = None
+        # `take_native_session_id` pops, so it runs once for a turn. The meta
+        # the total is merged into is set once the row holds the native id
+        # of this turn (after the re-home, when there is one).
+        native_id_taken = False
+        meta_base: dict[str, object] | None = None
         error: str | None = None
 
         # Everything from here on runs with an open turn in the store, so
@@ -1218,6 +1227,20 @@ class TurnRunner:
                                     event,
                                     result=replace(event.result, engine_version=engine_version),
                                 )
+                                if (
+                                    backend.capabilities().reports_running_cost
+                                    and event.result.cost_usd is not None
+                                ):
+                                    cost_total = event.result.cost_usd
+                                    # A replay has no earlier total (new native session).
+                                    last_meta = None if forced_replay else session_row.native_meta
+                                    event = replace(
+                                        event,
+                                        result=replace(
+                                            event.result,
+                                            cost_usd=turn_cost(cost_total, last_meta),
+                                        ),
+                                    )
                             # Gate notices raised since the last event come first.
                             for gate_event in await drain_gate_events():
                                 yield gate_event
@@ -1360,6 +1383,7 @@ class TurnRunner:
                     if take_native_session_id is not None
                     else None
                 )
+                native_id_taken = True
                 if new_native_session_id is not None and (
                     new_native_session_id != session_row.native_session_id
                 ):
@@ -1369,6 +1393,7 @@ class TurnRunner:
                         backend.name,
                         new_native_session_id,
                     )
+                    meta_base = {}
                 elif forced_replay and new_native_session_id is None:
                     # FR-6.1: the REPLAY landed on a backend that reported
                     # no new native id (langchain, or a degraded turn that
@@ -1379,6 +1404,9 @@ class TurnRunner:
                     await anyio.to_thread.run_sync(
                         self._store.rehome_native, session_id, backend.name, None
                     )
+                    meta_base = {}
+                else:
+                    meta_base = dict(cast("dict[str, object]", session_row.native_meta or {}))
         except BaseException as exc:
             # `GeneratorExit` (the caller abandoning `session.stream()` --
             # `break`/early `aclose()` -- rather than draining it to a
@@ -1481,20 +1509,57 @@ class TurnRunner:
             # would otherwise sit `in_progress` until the next
             # `sweep_stale_turns` (session open) instead of recording what
             # actually happened.
-            with anyio.CancelScope(shield=True):
-                await anyio.to_thread.run_sync(
-                    lambda: self._store.finalize_turn(
-                        turn_id,
-                        status=terminal_status,
-                        final_text=final_text,
-                        structured_output=structured_output,
-                        usage=usage,
-                        cost_usd=cost_usd,
-                        error=error,
+            try:
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(
+                        lambda: self._store.finalize_turn(
+                            turn_id,
+                            status=terminal_status,
+                            final_text=final_text,
+                            structured_output=structured_output,
+                            usage=usage,
+                            cost_usd=cost_usd,
+                            error=error,
+                        )
                     )
-                )
-            self._interrupt_requested.discard(session_id)
-            self._busy.discard(session_id)
+                    # After the finalize, so a failure here cannot leave the
+                    # turn open. Only when the cost of the turn was stored.
+                    if cost_usd is not None and cost_total is not None:
+                        try:
+                            if not native_id_taken:
+                                meta_base = self._early_meta_base(
+                                    session_id, session_row, backend, forced_replay
+                                )
+                            if meta_base is not None:
+                                meta_base[COST_TOTAL_KEY] = cost_total
+                                await anyio.to_thread.run_sync(
+                                    self._store.set_native_meta, session_id, meta_base
+                                )
+                        except Exception:
+                            # The next turn's cost is then too high, no more.
+                            _logger.exception(
+                                "saving the cost total failed", extra={"turn_id": turn_id}
+                            )
+            finally:
+                self._interrupt_requested.discard(session_id)
+                self._busy.discard(session_id)
+
+    @staticmethod
+    def _early_meta_base(
+        session_id: str, session_row: SessionRow, backend: Backend, forced_replay: bool
+    ) -> dict[str, object] | None:
+        """The meta a cost total may be merged into when the turn ended before
+        its native id was handled; None = save nothing. The id is taken here
+        (it pops). A NEW id was not re-homed: the row still holds the old id,
+        which the next turn may resume with its own total, so nothing is
+        written."""
+        take = cast(
+            "Callable[[str], str | None] | None", getattr(backend, "take_native_session_id", None)
+        )
+        new_id = take(session_id) if take is not None else None
+        if forced_replay or (new_id is not None and new_id != session_row.native_session_id):
+            return None
+        return dict(cast("dict[str, object]", session_row.native_meta or {}))
 
     async def compact(self, session_id: str, instructions: str | None = None) -> StoredMessage:
         """Manual mirror compaction (FR-5.8 B3): summarize the session's

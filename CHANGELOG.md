@@ -10,6 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - A Cursor call of a caller's tool is stored as `tool_use` with the tool's name and arguments. Before,
   the stored name was `mcp` and the input held the bridge's wrapper (`providerIdentifier`, `toolName`).
+- An abandoned turn (a `break` out of `Session.stream()`) closes the engine stream of the Claude,
+  Codex and Cursor adapters at once. Before, the close came later from the event loop, so the
+  engine's interrupt could come after the caller had moved on.
+- `Session.run()` ends the turn before it raises `TurnExecutionFailed`. Before, the turn was
+  finalized later, so a caller that ran a new turn at once could get `TurnInProgress`.
+- The usage and the computed cost of a Codex turn are those of the turn. Before, the adapter used
+  `token_usage.total`, which is the total of the thread, so each later turn of a session counted
+  all earlier turns again. Costs already saved are not corrected. A Codex turn that is
+  interrupted, stopped or failed reports no tokens, so they are in no turn.
+- `TurnResult.cost_usd` of a Claude turn is the cost of the turn. Before, it was the running total
+  of the native session, so `Tradewind.usage()` counted money twice. The total is saved in the
+  session's `native_meta`. Costs already saved are not corrected. The first Claude turn after the
+  update of a session that exists already still has the whole total, once.
 - The first open of a session store file asks no name server. Before, yoyo looked the host name up
   once for each migration, so on a machine whose reverse DNS does not answer the first open took
   106 s. yoyo's own log table (`_yoyo_log`) now stays empty; `_tradewind_yoyo_migrations` still
@@ -21,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `interrupted (timeout)` at the moment the tool finished.
 
 ### Changed
+- `SessionStorePort` has a new method, `set_native_meta(session_id, meta)`; a caller's own store
+  must add it. `rehome_native` to another native session id now clears `native_meta`.
+  `Capabilities` has a new flag, `reports_running_cost` (default false).
 - The version comes from the git tag (hatch-vcs): the commit tagged `v0.17.0` builds as `0.17.0`,
   a later commit as a `.devN` version, and `tradewind.__version__` reads the installed version.
   A release is only a pushed tag `v` + a semantic version on `main`; no file holds the version, and

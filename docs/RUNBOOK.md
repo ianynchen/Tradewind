@@ -524,7 +524,11 @@ tests/integration/test_telemetry_live.py` (a few tiny turns on the Claude subscr
   `cached_input_tokens ⊆ input_tokens` held on both (4352≤15956, then 19968≤36250
   with the cache warming turn-over-turn), and `total_tokens = input + output` with
   reasoning a subset of output. The FR-10.5 mapping (`input − cached` at input rate,
-  `cached` at cache-read rate) stands as written.
+  `cached` at cache-read rate) stands as written. Checked live again 2026-12-24:
+  `token_usage.total` of `thread/tokenUsage/updated` is the THREAD's total (so the 36250 above
+  was the sum of both turns), `last` is the last model call, and a resumed thread first repeats
+  the previous turn's note. The usage of a turn is its last `total` minus (its first `total` minus
+  its first `last`), from the notes with the turn's own native id (`_TurnUsage`).
 - **`turn_usages()[-1]` during a turn is the turn ITSELF** — the runner opens the
   turn row before fetching, so the trigger upgrade initially read its own empty
   in-progress row instead of the last finished turn. Filter `status != "in_progress"`
