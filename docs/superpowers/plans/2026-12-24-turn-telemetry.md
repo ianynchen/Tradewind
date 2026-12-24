@@ -124,7 +124,8 @@ Span `turn`, attributes:
 | `tradewind.status`, `tradewind.end_reason` | a failed turn has the end reason `error` |
 | `gen_ai.usage.input_tokens` | input + cache read + cache write (the OTEL convention counts all) |
 | `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_creation.input_tokens` | |
-| `gen_ai.usage.cost` | the cost, only when known |
+| `gen_ai.usage.cost` | the cost in USD, only when known |
+| `tradewind.cost_currency` | `USD`, only with a cost |
 | `langfuse.observation.type` | `generation` |
 | `langfuse.observation.usage_details` | JSON `{"input", "output", "cache_read", "cache_write"}` of `Tokens` |
 | `langfuse.observation.cost_details` | JSON `{"total": cost}`, only when known |
