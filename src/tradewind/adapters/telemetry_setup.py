@@ -51,11 +51,11 @@ def setup_telemetry(
     *, service_name: str, otel_text: bool = False, langfuse_text: bool = False
 ) -> Telemetry:
     """Send the spans of this process to the addresses in the environment, and with
-    `OTEL_LOGS_EXPORTER=otlp` also its log lines. Call it once, before the first turn and after
-    the application has set up `logging`: a later `logging.basicConfig` does nothing, and a later
-    `logging.config.dictConfig` with a `root` entry stops the log lines. It removes the keys from the environment. `ConfigError`: the extra is not
-    installed, or a tracer provider is already set. Each other error is one warning, and the
-    program runs without telemetry."""
+    `OTEL_LOGS_EXPORTER=otlp` also its log lines. Call it once, before the first turn and after the
+    application has set up `logging`: a later `logging.basicConfig` does nothing, and a later
+    `logging.config.dictConfig` with a `root` entry stops the log lines. It removes the keys from
+    the environment. `ConfigError`: the extra is not installed, or a tracer provider is already
+    set. Each other error is one warning, and the program runs without telemetry."""
     try:
         if not isinstance(trace.get_tracer_provider(), trace.ProxyTracerProvider):
             raise ConfigError(
