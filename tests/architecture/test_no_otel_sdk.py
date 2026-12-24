@@ -3,24 +3,50 @@
 import ast
 from pathlib import Path
 
+import pytest
+
 _SRC = Path(__file__).resolve().parents[2] / "src"
+_FORBIDDEN = ("opentelemetry.sdk", "opentelemetry.exporter")
+
+
+def forbidden_imports(source: str) -> list[str]:
+    """The imported names of `source` that reach the SDK or an exporter."""
+    names: list[str] = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            names += [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            # `from opentelemetry import sdk` imports the module `opentelemetry.sdk`
+            names += [f"{node.module}.{alias.name}" for alias in node.names]
+    return [name for name in names if name.startswith(_FORBIDDEN)]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import opentelemetry.sdk.trace",
+        "from opentelemetry.sdk import trace",
+        "from opentelemetry import sdk",
+        "from opentelemetry import exporter",
+        "from opentelemetry.exporter.otlp.proto.http import trace_exporter",
+    ],
+)
+def test_the_check_finds_every_form_of_an_sdk_import(source: str) -> None:
+    assert forbidden_imports(source) != []
+
+
+def test_the_check_lets_the_api_through() -> None:
+    assert (
+        forbidden_imports("from opentelemetry import trace\nfrom opentelemetry.trace import Span")
+        == []
+    )
 
 
 def test_no_module_imports_the_opentelemetry_sdk_or_an_exporter() -> None:
     # import-linter sees an external package by its root only, so it cannot state this.
-    found: list[str] = []
-    for path in _SRC.rglob("*.py"):
-        for node in ast.walk(ast.parse(path.read_text())):
-            names = (
-                [alias.name for alias in node.names]
-                if isinstance(node, ast.Import)
-                else [node.module or ""]
-                if isinstance(node, ast.ImportFrom)
-                else []
-            )
-            found += [
-                f"{path.name}: {name}"
-                for name in names
-                if name.startswith(("opentelemetry.sdk", "opentelemetry.exporter"))
-            ]
-    assert found == []
+    found = {
+        path.name: forbidden_imports(path.read_text())
+        for path in _SRC.rglob("*.py")
+        if forbidden_imports(path.read_text())
+    }
+    assert found == {}

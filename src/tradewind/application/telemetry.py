@@ -62,9 +62,11 @@ def _count(usage: Mapping[str, object], *keys: str) -> int:
 
 
 def tokens(usage: Mapping[str, object]) -> Tokens:
-    """Read the `Tokens` of a backend's usage dict. Claude, Cursor and LangChain
-    count the input without the cache; Codex counts its `cached_input_tokens`
-    inside `input_tokens`, so they are taken out of it."""
+    """Read the `Tokens` of a backend's usage dict. Claude and Cursor count the
+    input without the cache; Codex counts its `cached_input_tokens` inside
+    `input_tokens`, so they are taken out of it. LangChain's `input_tokens`
+    includes cached tokens and its adapter drops the cache details, so there
+    `input` includes them."""
     cache_read = _count(
         usage, "cache_read_input_tokens", "cache_read_tokens", "cached_input_tokens"
     )

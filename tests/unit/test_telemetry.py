@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import logging
 from pathlib import Path
@@ -23,7 +24,7 @@ from telemetry_support import (  # noqa: F401
 from tradewind.application.client import Tradewind
 from tradewind.application.config import TradewindConfig
 from tradewind.application.telemetry import Tokens, TurnEnd, TurnTrace, tokens
-from tradewind.domain.errors import ConfigError, TurnInProgress
+from tradewind.domain.errors import ConfigError, TurnExecutionFailed, TurnInProgress
 from tradewind.domain.events import Event, TurnStarted
 from tradewind.domain.models import (
     ApiKeyAuth,
@@ -57,6 +58,15 @@ async def _session(
     if backend is not None:
         tw._backends["default"] = backend
     return await tw.create(_ID, options or SessionOptions())
+
+
+async def _ended_turns(spans: SpanLog) -> list[ReadableSpan]:  # noqa: F811
+    """The ended `turn` spans, once there is one (polls at most 2 s)."""
+    for _ in range(100):
+        if spans.turns():
+            break
+        await asyncio.sleep(0.02)
+    return spans.turns()
 
 
 def _attrs(span: ReadableSpan) -> dict[str, object]:
@@ -116,6 +126,12 @@ async def _run_failed_event(tmp_path: Path) -> None:
         pass
 
 
+async def _run_failed_via_run(tmp_path: Path) -> None:
+    session = await _session(tmp_path, ScriptedBackend(_profile(), [failed("boom")]))
+    with pytest.raises(TurnExecutionFailed):
+        await session.run("hi")
+
+
 async def _run_backend_raises(tmp_path: Path) -> None:
     backend = ScriptedBackend(_profile(), [], raises=RuntimeError("boom"))
     session = await _session(tmp_path, backend)
@@ -158,6 +174,7 @@ async def _run_task_cancelled(tmp_path: Path) -> None:
     [
         (_run_completed, "completed", "end_turn", False),
         (_run_failed_event, "failed", "error", True),
+        (_run_failed_via_run, "failed", "error", True),
         (_run_backend_raises, "failed", "error", True),
         (_run_stopped, "interrupted", "interrupted", False),
         (_run_timeout, "interrupted", "timeout", False),
@@ -175,7 +192,9 @@ async def test_each_way_to_end_makes_one_ended_turn_span(
 ) -> None:
     await scenario(tmp_path)
 
-    [span] = spans.turns()  # finished = ended; the exporter sees a span once
+    # `session.run()` raises on a failed turn before the generator is closed,
+    # so the span (like the store write) ends a moment later: poll, bounded.
+    [span] = await _ended_turns(spans)
     attrs = _attrs(span)
     assert attrs["tradewind.status"] == status
     assert attrs["tradewind.end_reason"] == end_reason
@@ -186,6 +205,22 @@ async def test_each_way_to_end_makes_one_ended_turn_span(
     assert attrs["langfuse.observation.type"] == "generation"
     assert span.status.status_code == (StatusCode.ERROR if is_error else StatusCode.UNSET)
     assert span.status.description is None
+
+
+async def test_a_bare_break_out_of_stream_ends_the_span_once_the_generator_is_closed(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    session = await _session(tmp_path, ScriptedBackend(_profile(), [], wait=True))
+    stream = session.stream("hi")
+    async for _ in stream:
+        break
+    del stream  # no aclose(): the event loop closes the generator a moment later
+    gc.collect()
+
+    [span] = await _ended_turns(spans)
+    assert _attrs(span)["tradewind.status"] == "failed"
+    assert span.status.status_code == StatusCode.ERROR
 
 
 async def test_completed_turn_has_tokens_and_cost(spans: SpanLog, tmp_path: Path) -> None:  # noqa: F811
