@@ -21,6 +21,7 @@ from telemetry_setup_support import (
 )
 
 _TRACES = "/v1/traces"
+_METRICS = "/v1/metrics"
 _LANGFUSE_TRACES = "/api/public/otel/v1/traces"
 _ENGINE_ENV = """
 import subprocess
@@ -47,7 +48,7 @@ telemetry.close()
 
     assert set(otlp.spans()) == {"turn", "tool: look", "SELECT"}
     assert set(langfuse.spans()) == {"turn", "tool: look"}
-    assert {request.path for request in otlp.requests} == {_TRACES}
+    assert {request.path for request in otlp.requests} == {_TRACES, _METRICS}
     assert {request.path for request in langfuse.requests} == {_LANGFUSE_TRACES}
     assert "app-1" in otlp.text()
     assert "app-1" in langfuse.text()
@@ -365,7 +366,7 @@ telemetry.close()
 """,
         otlp_env(otlp.url + "/") | langfuse_env(langfuse.url + "/"),
     )
-    assert {request.path for request in otlp.requests} == {_TRACES}
+    assert {request.path for request in otlp.requests} == {_TRACES, _METRICS}
     assert {request.path for request in langfuse.requests} == {_LANGFUSE_TRACES}
     assert {r.headers["authorization"] for r in langfuse.requests} == {_langfuse_sign_in()}
 
@@ -434,8 +435,13 @@ except ConfigError as error:
 @pytest.mark.parametrize(
     ("with_otlp", "with_logs", "with_langfuse", "what"),
     [
-        (True, True, True, "traces to OTLP, log lines to OTLP, traces to LangFuse"),
-        (True, False, False, "traces to OTLP"),
+        (
+            True,
+            True,
+            True,
+            "traces to OTLP, metrics to OTLP, log lines to OTLP, traces to LangFuse",
+        ),
+        (True, False, False, "traces to OTLP, metrics to OTLP"),
         (False, False, True, "traces to LangFuse"),
         (False, False, False, None),
     ],
@@ -493,7 +499,7 @@ def test_the_runbook_example_sends_to_both_addresses(otlp: Address, langfuse: Ad
 
     assert set(otlp.spans()) == {"work"}
     assert set(langfuse.spans()) == {"work"}
-    start = "telemetry: on: traces to OTLP, log lines to OTLP, traces to LangFuse"
+    start = "telemetry: on: traces to OTLP, metrics to OTLP, log lines to OTLP, traces to LangFuse"
     assert [line.body.string_value for line in otlp.lines()] == [start, "a line of the app"]
     for request in otlp.requests:
         assert request.headers["authorization"] == "Basic MTIzNDU2OmdsY19leGFtcGxl"

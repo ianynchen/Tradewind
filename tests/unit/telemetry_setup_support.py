@@ -18,8 +18,12 @@ from pathlib import Path
 
 import anyio
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
+from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
+    ExportMetricsServiceRequest,
+)
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord
+from opentelemetry.proto.metrics.v1.metrics_pb2 import HistogramDataPoint, Metric, NumberDataPoint
 from opentelemetry.proto.trace.v1.trace_pb2 import Span
 from telemetry_support import ScriptedBackend, completed
 
@@ -29,7 +33,7 @@ LANGFUSE_SECRET = "not-a-real-secret"
 # What each program starts with.
 _PRELUDE = """
 import logging, os, sys
-from opentelemetry import baggage, context, propagate, trace
+from opentelemetry import baggage, context, metrics, propagate, trace
 from tradewind import setup_telemetry
 from tradewind.domain.errors import ConfigError
 """
@@ -91,6 +95,19 @@ class Address:
             for line in scope.log_records
         ]
 
+    def metrics(self) -> dict[str, Metric]:
+        """The metrics it got, by name; a name that came twice is an error."""
+        found: dict[str, Metric] = {}
+        for request in self.requests:
+            if request.path != "/v1/metrics":
+                continue
+            for resource in ExportMetricsServiceRequest.FromString(request.body).resource_metrics:
+                for scope in resource.scope_metrics:
+                    for metric in scope.metrics:
+                        assert metric.name not in found
+                        found[metric.name] = metric
+        return found
+
     def text(self) -> str:
         """Everything it got, to search for a text in any field."""
         return "".join(request.body.decode("utf-8", "replace") for request in self.requests)
@@ -123,8 +140,10 @@ def langfuse_env(url: str) -> dict[str, str]:
 LOGS_ENV = {"OTEL_LOGS_EXPORTER": "otlp"}
 
 
-def attributes(span: Span | LogRecord) -> dict[str, str]:
-    return {entry.key: entry.value.string_value for entry in span.attributes}
+def attributes(
+    of: Span | LogRecord | HistogramDataPoint | NumberDataPoint,
+) -> dict[str, str]:
+    return {entry.key: entry.value.string_value for entry in of.attributes}
 
 
 @dataclass(frozen=True)

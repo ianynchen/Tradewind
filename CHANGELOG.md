@@ -43,6 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the release notes are generated from the PRs merged since the previous tag.
 
 ### Added
+- Two standard OpenTelemetry metrics: `gen_ai.invoke_agent.duration` for each turn and
+  `gen_ai.execute_tool.duration` for each tool call, in seconds, with `error.type` on those that failed
+  and the trace of the turn as example. No id and no text is an attribute. With no SDK they do nothing.
+  `setup_telemetry` sends them, and every other metric of the process, to the OTLP address each 60 s
+  and at `close`. **They are on when `OTEL_EXPORTER_OTLP_ENDPOINT` is set;** `OTEL_METRICS_EXPORTER=none`
+  switches them off. LangFuse gets none. See `docs/RUNBOOK.md` "Metrics".
 - `setup_telemetry(service_name=, otel_text=, langfuse_text=)` and `Telemetry` (with the extra
   `tradewind[telemetry]`): an application calls it once to send the spans to an OTLP address (for
   example Grafana Cloud) and to LangFuse, and with `OTEL_LOGS_EXPORTER=otlp` the log lines to the OTLP

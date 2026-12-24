@@ -388,10 +388,12 @@ source_modules = ["tradewind"]
 forbidden_modules = ["opentelemetry"]
 ignore_imports = [
     "tradewind.application.telemetry -> opentelemetry",
+    "tradewind.application.turn_metrics -> opentelemetry",
     "tradewind.adapters.telemetry_setup -> opentelemetry",
     "tradewind.adapters.langfuse_spans -> opentelemetry",
     "tradewind.adapters.mcp_spans -> opentelemetry",
     "tradewind.adapters.otlp_logs -> opentelemetry",
+    "tradewind.adapters.otlp_metrics -> opentelemetry",
     "tradewind.adapters.otlp_spans -> opentelemetry",
     "tradewind.adapters.span_text -> opentelemetry",
 ]

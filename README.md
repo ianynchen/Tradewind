@@ -633,7 +633,8 @@ on a guess.
 
 ## Telemetry
 
-Each turn makes one OpenTelemetry span, and each tool call a span under it. With no SDK they do
+Each turn makes one OpenTelemetry span, and each tool call a span under it. Two standard metrics
+measure the turns and the tool calls: how many, how slow, how many failed. With no SDK they do
 nothing. An application that wants them sent calls `setup_telemetry` once. It reads the standard
 variables (`OTEL_EXPORTER_OTLP_ENDPOINT`, `LANGFUSE_BASE_URL` and the keys); an address with no variable
 gets nothing.
@@ -645,7 +646,7 @@ telemetry = setup_telemetry(service_name="my-app")
 try:
     ...  # TradewindConfig(..., trace_text=telemetry.text), then run the turns
 finally:
-    telemetry.close()  # without it the spans and lines that wait are lost
+    telemetry.close()  # without it the spans, measurements and lines that wait are lost
 ```
 
 It needs the extra: `uv add "tradewind[telemetry] @ git+https://github.com/ianynchen/Tradewind.git"`, or the same with `pip install`.
