@@ -220,7 +220,7 @@ CREATE TABLE turns (
   status       TEXT NOT NULL,      -- 'completed'|'interrupted'|'cancelled'|'failed'|'in_progress'
   final_text   TEXT,
   usage_json   TEXT,
-  cost_usd     REAL,
+  cost_usd     REAL,               -- cost of the turn; Claude reports a running total, the runner stores the difference (native_meta `cost_total_usd`)
   started_at   TEXT, completed_at TEXT,
   error_json   TEXT,
   structured_output_json TEXT        -- FR-1.3: schema turn's result (JSON); NULL otherwise (migration 0003)

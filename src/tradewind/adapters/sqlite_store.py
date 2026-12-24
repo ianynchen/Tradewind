@@ -352,11 +352,34 @@ class SqliteSessionStore(SessionStorePort):
                 *cast("list[dict[str, object]]", existing.native_history),
                 {"backend": existing.backend, "native_session_id": existing.native_session_id},
             ]
+            # The meta belongs to the native session: another id starts it empty.
+            meta = cast("dict[str, object] | None", existing.native_meta)
+            if existing.native_session_id != native_session_id:
+                meta = None
             self._conn.execute(
                 "UPDATE sessions SET backend = ?, native_session_id = ?, "
-                "native_history_json = ?, updated_at = ? WHERE session_id = ?",
-                (backend, native_session_id, json.dumps(history), _now_iso(), session_id),
+                "native_history_json = ?, native_meta_json = ?, updated_at = ? "
+                "WHERE session_id = ?",
+                (
+                    backend,
+                    native_session_id,
+                    json.dumps(history),
+                    json.dumps(meta) if meta is not None else None,
+                    _now_iso(),
+                    session_id,
+                ),
             )
+            self._conn.commit()
+
+    def set_native_meta(self, session_id: str, meta: dict[str, object] | None) -> None:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE sessions SET native_meta_json = ?, updated_at = ? WHERE session_id = ?",
+                (json.dumps(meta) if meta is not None else None, _now_iso(), session_id),
+            )
+            if cur.rowcount == 0:
+                self._conn.rollback()
+                raise SessionNotFound(session_id)
             self._conn.commit()
 
     def begin_turn(self, session_id: str, turn_id: str, native_turn_id: str | None) -> None:

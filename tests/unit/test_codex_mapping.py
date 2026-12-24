@@ -39,8 +39,6 @@ from openai_codex.generated.v2_all import (
     ThreadItem,
     ThreadReadResponse,
     ThreadStatus,
-    ThreadTokenUsage,
-    TokenUsageBreakdown,
     Turn,
     TurnStatus,
     UnknownCommandAction,
@@ -51,7 +49,6 @@ from openai_codex.generated.v2_all import (
 from tradewind.adapters.codex_backend import (
     _denied_shim_permission_event,
     _final_text_from_items,
-    _usage_dict,
     mcp_server_config_overrides,
     thread_item_to_messages,
     thread_read_items,
@@ -573,36 +570,6 @@ def test_final_text_falls_back_to_last_phaseless_message() -> None:
 
 def test_final_text_of_no_messages_is_none() -> None:
     assert _final_text_from_items([]) is None
-
-
-# --- _usage_dict ------------------------------------------------------
-
-
-def test_usage_dict_reads_the_total_breakdown() -> None:
-    usage = ThreadTokenUsage(
-        last=TokenUsageBreakdown(
-            cached_input_tokens=1,
-            input_tokens=2,
-            output_tokens=3,
-            reasoning_output_tokens=4,
-            total_tokens=10,
-        ),
-        total=TokenUsageBreakdown(
-            cached_input_tokens=5,
-            input_tokens=6,
-            output_tokens=7,
-            reasoning_output_tokens=8,
-            total_tokens=26,
-        ),
-    )
-
-    assert _usage_dict(usage) == {
-        "input_tokens": 6,
-        "cached_input_tokens": 5,
-        "output_tokens": 7,
-        "reasoning_output_tokens": 8,
-        "total_tokens": 26,
-    }
 
 
 # --- mcp_server_config_overrides ---------------------------------------
