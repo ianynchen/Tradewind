@@ -3206,3 +3206,99 @@ async def test_a_backend_without_the_flag_keeps_its_cost_and_writes_no_meta(
     costs = await _costs_of(session, 2)
 
     assert costs == [pytest.approx(0.010), pytest.approx(0.0105)]
+
+
+async def _stream_until_completed(session: Any, prompt: str) -> None:
+    async with aclosing(session.stream(prompt)) as events:
+        async for event in events:
+            if isinstance(event, TurnCompleted):
+                break
+
+
+async def test_a_break_at_turn_completed_still_saves_the_total(tmp_path: Path) -> None:
+    profile = _profile(backend="claude")
+    tw = Tradewind(_config(tmp_path, profile))
+    tw._backends["default"] = _RunningCostBackend(
+        profile, NativeStoreConfig(), [(0.010, "n1"), (0.0105, "n1"), (0.011, "n1")]
+    )
+    session = await tw.create(_VALID_ID, SessionOptions())
+    await session.run("p1")
+    await _stream_until_completed(session, "p2")
+    third = await session.run("p3")
+
+    assert third.cost_usd == pytest.approx(0.0005)
+    assert (await tw.usage(_VALID_ID)).cost_usd == pytest.approx(0.011)
+
+
+async def test_a_break_with_a_new_native_id_saves_no_total(tmp_path: Path) -> None:
+    profile = _profile(backend="claude")
+    tw = Tradewind(_config(tmp_path, profile))
+    tw._backends["default"] = _RunningCostBackend(
+        profile, NativeStoreConfig(), [(0.010, "n1"), (0.004, "n2"), (0.020, "n3")]
+    )
+    session = await tw.create(_VALID_ID, SessionOptions())
+    await session.run("p1")
+    await _stream_until_completed(session, "p2")
+    third = await session.run("p3")
+
+    assert third.cost_usd == pytest.approx(0.020)
+
+
+async def test_a_cancelled_consumer_after_turn_completed_still_saves_the_total(
+    tmp_path: Path,
+) -> None:
+    profile = _profile(backend="claude")
+    tw = Tradewind(_config(tmp_path, profile))
+    tw._backends["default"] = _RunningCostBackend(
+        profile, NativeStoreConfig(), [(0.010, "n1"), (0.0105, "n1"), (0.011, "n1")]
+    )
+    session = await tw.create(_VALID_ID, SessionOptions())
+    await session.run("p1")
+
+    async def consume() -> None:
+        async with aclosing(session.stream("p2")) as events:
+            async for event in events:
+                if isinstance(event, TurnCompleted):
+                    await anyio.sleep_forever()
+
+    with anyio.move_on_after(0.3):
+        await consume()
+    third = await session.run("p3")
+
+    assert third.cost_usd == pytest.approx(0.0005)
+
+
+async def test_a_failing_total_write_still_finalizes_the_turn_with_its_cost(
+    tmp_path: Path,
+) -> None:
+    profile = _profile(backend="claude")
+    tw = Tradewind(_config(tmp_path, profile))
+    tw._backends["default"] = _RunningCostBackend(profile, NativeStoreConfig(), [(0.010, "n1")])
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise RuntimeError("disk full")
+
+    tw._store.set_native_meta = boom  # type: ignore[method-assign]
+    session = await tw.create(_VALID_ID, SessionOptions())
+
+    result = await session.run("p1")
+
+    assert result.cost_usd == pytest.approx(0.010)
+    assert (await tw.usage(_VALID_ID)).cost_usd == pytest.approx(0.010)
+
+
+async def test_a_lost_native_session_costs_its_whole_total(tmp_path: Path) -> None:
+    profile = _profile(backend="claude")
+    tw = Tradewind(_config(tmp_path, profile))
+
+    class _Lost(_RunningCostBackend):
+        async def probe_native(self, session: SessionRow) -> bool:  # noqa: ARG002
+            return False
+
+    tw._backends["default"] = _Lost(profile, NativeStoreConfig(), [(0.010, "n1"), (0.030, "n2")])
+    session = await tw.create(_VALID_ID, SessionOptions())
+    await session.run("p1")
+
+    second = await session.run("p2")
+
+    assert second.cost_usd == pytest.approx(0.030)

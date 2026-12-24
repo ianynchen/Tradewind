@@ -802,6 +802,10 @@ class TurnRunner:
         # The running total of a backend that reports one (Claude): saved in
         # `native_meta` after the turn, so the next turn can take the difference.
         cost_total: float | None = None
+        # Set once the native id of the turn was taken (and the row re-homed
+        # if it changed); `take_native_session_id` pops, so it runs once.
+        native_id_handled = False
+        rehomed = False
         error: str | None = None
 
         # Everything from here on runs with an open turn in the store, so
@@ -1338,7 +1342,7 @@ class TurnRunner:
                     if take_native_session_id is not None
                     else None
                 )
-                rehomed = False
+                native_id_handled = True
                 if new_native_session_id is not None and (
                     new_native_session_id != session_row.native_session_id
                 ):
@@ -1360,13 +1364,6 @@ class TurnRunner:
                     await anyio.to_thread.run_sync(
                         self._store.rehome_native, session_id, backend.name, None
                     )
-                if cost_total is not None:
-                    # A failed write raises like the re-home above: the turn
-                    # is finalized, the next cost then includes this one.
-                    # A re-home cleared the old meta; keep its other keys otherwise.
-                    meta = {} if rehomed else dict(session_row.native_meta or {})
-                    meta[COST_TOTAL_KEY] = cost_total
-                    await anyio.to_thread.run_sync(self._store.set_native_meta, session_id, meta)
         except BaseException as exc:
             # `GeneratorExit` (the caller abandoning `session.stream()` --
             # `break`/early `aclose()` -- rather than draining it to a
@@ -1448,6 +1445,16 @@ class TurnRunner:
             # `sweep_stale_turns` (session open) instead of recording what
             # actually happened.
             with anyio.CancelScope(shield=True):
+                if cost_total is not None:
+                    await self._save_cost_total(
+                        session_id,
+                        session_row,
+                        backend,
+                        cost_total,
+                        native_id_handled=native_id_handled,
+                        rehomed=rehomed,
+                        forced_replay=forced_replay,
+                    )
                 await anyio.to_thread.run_sync(
                     lambda: self._store.finalize_turn(
                         turn_id,
@@ -1461,6 +1468,41 @@ class TurnRunner:
                 )
             self._interrupt_requested.discard(session_id)
             self._busy.discard(session_id)
+
+    async def _save_cost_total(
+        self,
+        session_id: str,
+        session_row: SessionRow,
+        backend: Backend,
+        total: float,
+        *,
+        native_id_handled: bool,
+        rehomed: bool,
+        forced_replay: bool,
+    ) -> None:
+        """Save the running cost total in `native_meta`. Never raises: a lost
+        write only makes the next turn's cost too high, and the finalize must
+        follow. The total belongs to a native id: when the turn ended early
+        with a NEW native id and no re-home ran, the stored total is dropped
+        (the next turn opens a new native session and costs its whole total)."""
+        try:
+            new_id: str | None = None
+            if not native_id_handled:
+                take = cast(
+                    "Callable[[str], str | None] | None",
+                    getattr(backend, "take_native_session_id", None),
+                )
+                new_id = take(session_id) if take is not None else None
+            meta = {} if rehomed else dict(session_row.native_meta or {})
+            if not native_id_handled and (
+                forced_replay or (new_id is not None and new_id != session_row.native_session_id)
+            ):
+                meta.pop(COST_TOTAL_KEY, None)
+            else:
+                meta[COST_TOTAL_KEY] = total
+            await anyio.to_thread.run_sync(self._store.set_native_meta, session_id, meta)
+        except Exception:
+            _logger.exception("saving the cost total failed", extra={"session_id": session_id})
 
     async def compact(self, session_id: str, instructions: str | None = None) -> StoredMessage:
         """Manual mirror compaction (FR-5.8 B3): summarize the session's
