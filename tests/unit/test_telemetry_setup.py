@@ -480,8 +480,9 @@ def test_the_runbook_example_sends_to_both_addresses(otlp: Address, langfuse: Ad
     shell = _runbook_block("sh", "OTEL_EXPORTER_OTLP_ENDPOINT")
     env = dict(re.findall(r'^export (\w+)="(.*)"$', shell, re.MULTILINE)) | local
     program = _runbook_block("python", "setup_telemetry(")
-    turns = "    # ... run the turns ..."
+    turns = "    ...  # run the turns"
     assert turns in program
+    compile(program, "runbook", "exec")
     program = program.replace(
         turns,
         '    logging.getLogger("app").warning("a line of the app")\n'

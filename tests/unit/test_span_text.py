@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import Event, ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
+from opentelemetry.sdk.util.instrumentation import InstrumentationScope
 from opentelemetry.trace import Link, SpanContext, SpanKind, Status, StatusCode, TraceFlags
 
 from tradewind import TEXT_ATTRIBUTES
@@ -31,13 +33,15 @@ def test_the_copy_keeps_the_frame_and_drops_the_text() -> None:
         name="turn",
         context=_context(2),
         parent=_context(1),
+        resource=Resource({"service.name": "app-1"}),
         attributes={text: _SECRET, "error.message": _SECRET, "tradewind.backend": "fake"},
         events=[
             Event("exception", {"exception.type": "ValueError", "exception.message": _SECRET}, 5),
             Event("note", {"text": _SECRET}, 6),
         ],
         links=[Link(_context(3), {"text": _SECRET})],
-        kind=SpanKind.INTERNAL,
+        kind=SpanKind.CLIENT,
+        instrumentation_scope=InstrumentationScope("app"),
         status=Status(StatusCode.ERROR, _SECRET),
         start_time=10,
         end_time=20,
@@ -48,8 +52,9 @@ def test_the_copy_keeps_the_frame_and_drops_the_text() -> None:
 
     [copy] = kept.spans
     assert (copy.name, copy.context, copy.parent) == ("turn", span.context, span.parent)
-    assert (copy.start_time, copy.end_time, copy.kind) == (10, 20, SpanKind.INTERNAL)
-    assert (copy.resource, copy.instrumentation_scope) == (span.resource, None)
+    assert (copy.start_time, copy.end_time, copy.kind) == (10, 20, SpanKind.CLIENT)
+    assert copy.resource.attributes["service.name"] == "app-1"
+    assert copy.instrumentation_scope == InstrumentationScope("app")
     assert copy.status.status_code == StatusCode.ERROR
     assert copy.status.description is None
     assert dict(copy.attributes or {}) == {"tradewind.backend": "fake"}

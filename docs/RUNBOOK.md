@@ -362,7 +362,7 @@ logging.basicConfig(level=logging.INFO)  # first: the setup adds its handler to 
 telemetry = setup_telemetry(service_name="my-app", otel_text=False, langfuse_text=False)
 try:
     # config = TradewindConfig(..., trace_text=telemetry.text)
-    # ... run the turns ...
+    ...  # run the turns
 finally:
     telemetry.close(seconds=2)
 ```
@@ -420,8 +420,8 @@ Also:
 - **Errors.** `ConfigError` for a tracer provider that is already set, and for no extra when an address
   is set (with no address nothing is loaded, so the extra is not needed). Any other error is one
   warning with the type of the error, and the program runs without telemetry. A LangFuse address
-  with a key missing is one warning, and LangFuse gets nothing. When the setup works, it writes one INFO line that says what is on, for
-  example `telemetry: on: traces to OTLP, log lines to OTLP, traces to LangFuse`. The logger is
+  with a key missing is one warning, and LangFuse gets nothing.
+  When the setup works, it writes one INFO line that says what is on, for example `telemetry: on: traces to OTLP, log lines to OTLP, traces to LangFuse`. The logger is
   `tradewind.adapters.telemetry_setup`: the line shows only if the application shows INFO, and with the
   log lines on it goes to the OTLP address too.
 - **What the SDK writes.** For a failed batch the SDK writes several log lines, not one. A header in
