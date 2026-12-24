@@ -1071,12 +1071,12 @@ def _completed(item: Any) -> SimpleNamespace:
     )
 
 
-def _turn_done(status: str = "completed") -> SimpleNamespace:
+def _turn_done(status: str = "completed", turn_id: str = "n-1") -> SimpleNamespace:
     from openai_codex.generated.v2_all import Turn, TurnCompletedNotification, TurnStatus
 
     return _note(
         TurnCompletedNotification(
-            thread_id="t-1", turn=Turn(id="n-1", items=[], status=TurnStatus(status))
+            thread_id="t-1", turn=Turn(id=turn_id, items=[], status=TurnStatus(status))
         )
     )
 
@@ -1902,3 +1902,124 @@ def test_installed_sdk_keeps_the_app_server_process_where_the_adapter_reads_it()
 def test_max_effort_maps_to_codex_s_highest_level() -> None:
     assert _reasoning_effort("max") == _reasoning_effort("xhigh")
     assert _reasoning_effort("high") is not None and _reasoning_effort(None) is None
+
+
+# --- usage and cost of ONE turn: Codex's `total` is the thread's total
+# (measured live 2026-12-24), `last` the last model call ---
+
+
+def _usage_note(
+    turn_id: str, last: tuple[int, int, int], total: tuple[int, int, int]
+) -> SimpleNamespace:
+    from openai_codex.generated.v2_all import (
+        ThreadTokenUsage,
+        ThreadTokenUsageUpdatedNotification,
+        TokenUsageBreakdown,
+    )
+
+    def breakdown(t: tuple[int, int, int]) -> TokenUsageBreakdown:
+        return TokenUsageBreakdown(
+            input_tokens=t[0],
+            cached_input_tokens=t[1],
+            output_tokens=t[2],
+            reasoning_output_tokens=0,
+            total_tokens=t[0] + t[2],
+        )
+
+    return _note(
+        ThreadTokenUsageUpdatedNotification(
+            thread_id="t-1",
+            turn_id=turn_id,
+            token_usage=ThreadTokenUsage(last=breakdown(last), total=breakdown(total)),
+        )
+    )
+
+
+_FIRST_TURN_NOTE = ((16658, 9216, 6), (16658, 9216, 6))
+_SECOND_TURN_NOTES = [
+    ((16694, 16655, 50), (33352, 25871, 56)),
+    ((16835, 16691, 31), (50187, 42562, 87)),
+    ((16921, 16832, 73), (67108, 59394, 160)),
+    ((17049, 16918, 6), (84157, 76312, 166)),
+]
+
+
+def _turn_usage(events: list[object]) -> dict[str, int]:
+    from tradewind.domain.events import TurnCompleted
+
+    completed = [e for e in events if isinstance(e, TurnCompleted)]
+    assert len(completed) == 1
+    return completed[0].result.usage
+
+
+async def test_a_new_thread_turn_reports_its_own_tokens() -> None:
+    events, _ = await _consume_all(
+        _queue_of(_usage_note("d2b819", *_FIRST_TURN_NOTE), _turn_done(turn_id="d2b819"))
+    )
+
+    usage = _turn_usage(events)
+    assert (usage["input_tokens"], usage["cached_input_tokens"], usage["output_tokens"]) == (
+        16658,
+        9216,
+        6,
+    )
+
+
+async def test_a_resumed_turn_ignores_the_repeated_note_and_the_earlier_turns() -> None:
+    notes = [_usage_note("d2b819", *_FIRST_TURN_NOTE)]  # repeated by the engine
+    notes += [_usage_note("2e1fef", last, total) for last, total in _SECOND_TURN_NOTES]
+
+    events, _ = await _consume_all(_queue_of(*notes, _turn_done(turn_id="2e1fef")))
+
+    usage = _turn_usage(events)
+    assert (usage["input_tokens"], usage["cached_input_tokens"], usage["output_tokens"]) == (
+        67499,
+        67096,
+        160,
+    )
+    assert usage["total_tokens"] == 67499 + 160
+
+
+async def test_a_note_that_comes_twice_counts_once() -> None:
+    notes = [_usage_note("2e1fef", last, total) for last, total in _SECOND_TURN_NOTES]
+    notes.insert(2, notes[1])
+
+    events, _ = await _consume_all(_queue_of(*notes, _turn_done(turn_id="2e1fef")))
+
+    assert _turn_usage(events)["input_tokens"] == 67499
+
+
+async def test_a_turn_without_a_note_has_no_usage() -> None:
+    events, _ = await _consume_all(
+        _queue_of(_usage_note("other", *_FIRST_TURN_NOTE), _turn_done(turn_id="2e1fef"))
+    )
+
+    assert _turn_usage(events) == {}
+
+
+async def test_the_computed_cost_is_that_of_the_turns_tokens() -> None:
+    from tradewind.domain.events import TurnCompleted
+    from tradewind.domain.models import ModelCost, ModelMeta
+
+    spec = ModelSpec(
+        model="gpt-5.4-mini",
+        meta=ModelMeta(
+            context_window=200_000,
+            max_tokens=8_000,
+            cost=ModelCost(input=1_000_000.0, output=1_000_000.0, cache_read=0.0, cache_write=0.0),
+        ),
+    )
+    backend = CodexBackend(_profile(), NativeStoreConfig())
+    notes = [_usage_note("d2b819", *_FIRST_TURN_NOTE)]
+    notes += [_usage_note("2e1fef", last, total) for last, total in _SECOND_TURN_NOTES]
+
+    events = [
+        e
+        async for e in backend._consume(
+            "turn-1", _queue_of(*notes, _turn_done(turn_id="2e1fef")), spec
+        )
+    ]
+
+    completed = next(e for e in events if isinstance(e, TurnCompleted))
+    # Uncached input (67499 - 67096) plus output (160), at $1 per token.
+    assert completed.result.cost_usd == pytest.approx(403 + 160)

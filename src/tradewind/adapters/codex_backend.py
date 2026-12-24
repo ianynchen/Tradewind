@@ -620,15 +620,43 @@ def _computed_cost(model_spec: ModelSpec, usage: dict[str, int]) -> float | None
     )
 
 
-def _usage_dict(usage: ThreadTokenUsage) -> dict[str, int]:
-    total = usage.total
-    return {
-        "input_tokens": total.input_tokens,
-        "cached_input_tokens": total.cached_input_tokens,
-        "output_tokens": total.output_tokens,
-        "reasoning_output_tokens": total.reasoning_output_tokens,
-        "total_tokens": total.total_tokens,
-    }
+_USAGE_FIELDS = (
+    "input_tokens",
+    "cached_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+    "total_tokens",
+)
+
+
+class _TurnUsage:
+    """The token usage of ONE native turn from `thread/tokenUsage/updated`
+    notes. Codex's `total` is the thread's total, not the turn's (measured
+    live 2026-12-24), and a resumed thread first repeats the previous turn's
+    note. So only notes of the asked turn id count; the turn's usage is its
+    last `total` minus the thread total before its first model call (its
+    first `total` minus its first `last`). `last` values are never added up:
+    a note can come twice."""
+
+    def __init__(self) -> None:
+        self._before: dict[str, dict[str, int]] = {}
+        self._latest: dict[str, dict[str, int]] = {}
+
+    def observe(self, turn_id: str, usage: ThreadTokenUsage) -> None:
+        total = {f: cast(int, getattr(usage.total, f)) for f in _USAGE_FIELDS}
+        if turn_id not in self._before:
+            self._before[turn_id] = {
+                f: total[f] - cast(int, getattr(usage.last, f)) for f in _USAGE_FIELDS
+            }
+        self._latest[turn_id] = total
+
+    def of(self, turn_id: str) -> dict[str, int]:
+        """The usage of `turn_id`; `{}` when no note named it."""
+        latest = self._latest.get(turn_id)
+        if latest is None:
+            return {}
+        before = self._before[turn_id]
+        return {f: latest[f] - before[f] for f in _USAGE_FIELDS}
 
 
 def _reasoning_effort(effort: EffortLevel | None) -> ReasoningEffort | None:
@@ -1790,7 +1818,7 @@ class CodexBackend(Backend):
         is `tool` work that ends inside the engine's turn, so no background
         or subagent work outlives `turn/completed`."""
         agent_messages: list[AgentMessageThreadItem] = []
-        usage: ThreadTokenUsage | None = None
+        turn_usage = _TurnUsage()
         broker_terminated = False
         stop_reason: str | None = None
         while True:
@@ -1868,9 +1896,10 @@ class CodexBackend(Backend):
                 # be cross-referenced against the native transcript.
                 yield ItemCompleted(message=engine_compaction_record(native_id=payload.turn_id))
             elif isinstance(payload, ThreadTokenUsageUpdatedNotification):
-                usage = payload.token_usage
+                turn_usage.observe(payload.turn_id, payload.token_usage)
             elif isinstance(payload, TurnCompletedNotification):
                 turn = payload.turn
+                usage = turn_usage.of(turn.id)
                 if stop_reason is not None:
                     # 05 §2.6: OUR policy stop -- a failed turn naming the
                     # reason, never a caller interrupt (even when the engine
@@ -1888,10 +1917,10 @@ class CodexBackend(Backend):
                                 status="completed",
                                 end_reason="broker_terminated",
                                 final_text=_final_text_from_items(agent_messages),
-                                usage=_usage_dict(usage) if usage is not None else {},
+                                usage=usage,
                                 cost_usd=_computed_cost(
                                     model_spec,
-                                    _usage_dict(usage) if usage is not None else {},
+                                    usage,
                                 ),
                             )
                         )
@@ -1923,14 +1952,12 @@ class CodexBackend(Backend):
                             # `Unsupported` before any cap could apply.
                             end_reason="end_turn",
                             final_text=final_text,
-                            usage=_usage_dict(usage) if usage is not None else {},
+                            usage=usage,
                             # Codex reports no per-turn dollar figure, so
                             # this is COMPUTED from the tier's cost table
                             # when one exists (FR-10.5; API-equivalent
                             # price on subscription auth), else honest None.
-                            cost_usd=_computed_cost(
-                                model_spec, _usage_dict(usage) if usage is not None else {}
-                            ),
+                            cost_usd=_computed_cost(model_spec, usage),
                             structured_output=structured_output,
                         )
                     )
