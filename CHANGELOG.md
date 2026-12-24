@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   finalized later, so a caller that ran a new turn at once could get `TurnInProgress`.
 - The usage and the computed cost of a Codex turn are those of the turn. Before, the adapter used
   `token_usage.total`, which is the total of the thread, so each later turn of a session counted
-  all earlier turns again. Costs already saved are not corrected.
+  all earlier turns again. Costs already saved are not corrected. A Codex turn that is
+  interrupted, stopped or failed reports no tokens, so they are in no turn.
 - `TurnResult.cost_usd` of a Claude turn is the cost of the turn. Before, it was the running total
   of the native session, so `Tradewind.usage()` counted money twice. The total is saved in the
   session's `native_meta`. Costs already saved are not corrected. The first Claude turn after the
