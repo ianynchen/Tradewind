@@ -1,5 +1,5 @@
-"""Connects the standard OpenTelemetry and LangFuse parts, so that the spans of the process reach
-the addresses in the environment.
+"""Connects the standard OpenTelemetry and LangFuse parts, so that the spans and the log lines of
+the process reach the addresses in the environment.
 
 Tradewind never calls it: an application does, once. The SDK and `langfuse` are in the extra
 `telemetry`: this module imports them, and the modules that do, only when an address is set."""
@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable, Sequence
 
 from opentelemetry import propagate, trace
+from opentelemetry.environment_variables import OTEL_LOGS_EXPORTER
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from tradewind.domain.errors import ConfigError
@@ -49,8 +50,10 @@ class Telemetry:
 def setup_telemetry(
     *, service_name: str, otel_text: bool = False, langfuse_text: bool = False
 ) -> Telemetry:
-    """Send the spans of this process to the addresses in the environment. Call it once, before
-    the first turn. It removes the keys from the environment. `ConfigError`: the extra is not
+    """Send the spans of this process to the addresses in the environment, and with
+    `OTEL_LOGS_EXPORTER=otlp` also its log lines. Call it once, before the first turn and after
+    the application has set up `logging`: `logging.basicConfig` does nothing when the root logger
+    has a handler. It removes the keys from the environment. `ConfigError`: the extra is not
     installed, or a tracer provider is already set. Each other error is one warning, and the
     program runs without telemetry."""
     try:
@@ -59,15 +62,19 @@ def setup_telemetry(
                 "a tracer provider is already set: call setup_telemetry once, and set no other one"
             )
         otlp, langfuse = bool(os.environ.get(f"{_OTLP}ENDPOINT")), _langfuse_is_set()
+        logs = _logs_are_set(otlp=otlp)
         if not otlp and not langfuse:
             return Telemetry()
         stops = _connect(
             service_name,
             otlp=otlp,
             otel_text=otel_text,
+            logs=logs,
             langfuse=langfuse,
             langfuse_text=langfuse_text,
         )
+        parts = {"traces to OTLP": otlp, "log lines to OTLP": logs, "traces to LangFuse": langfuse}
+        _logger.info("telemetry: on: %s", ", ".join(part for part, on in parts.items() if on))
         return Telemetry(text=(otlp and otel_text) or (langfuse and langfuse_text), stops=stops)
     except ConfigError:
         raise
@@ -84,6 +91,19 @@ def setup_telemetry(
     finally:
         _forget(_OTLP)
         _forget(_LANGFUSE)
+
+
+def _logs_are_set(*, otlp: bool) -> bool:
+    names = os.environ.get(OTEL_LOGS_EXPORTER, "").split(",")
+    if "otlp" not in [name.strip() for name in names]:
+        return False
+    if not otlp:
+        _logger.warning(
+            "telemetry: no log line goes out: %s is otlp, but %sENDPOINT is not set",
+            OTEL_LOGS_EXPORTER,
+            _OTLP,
+        )
+    return otlp
 
 
 def _langfuse_is_set() -> bool:
@@ -103,9 +123,15 @@ def _forget(prefix: str) -> None:
 
 
 def _connect(
-    service_name: str, *, otlp: bool, otel_text: bool, langfuse: bool, langfuse_text: bool
+    service_name: str,
+    *,
+    otlp: bool,
+    otel_text: bool,
+    logs: bool,
+    langfuse: bool,
+    langfuse_text: bool,
 ) -> list[Callable[[], None]]:
-    """Make the provider and its exporters, and make it the global one. Returns what stops them."""
+    """Make the exporters, and make the tracer provider the global one. Returns what stops them."""
     from opentelemetry.processor.baggage import ALLOW_ALL_BAGGAGE_KEYS, BaggageSpanProcessor
     from opentelemetry.sdk.resources import SERVICE_NAME, Resource
     from opentelemetry.sdk.trace import TracerProvider
@@ -120,13 +146,17 @@ def _connect(
             from tradewind.adapters.otlp_spans import otlp_queue
 
             provider.add_span_processor(otlp_queue(text=otel_text))
+        if logs:
+            from tradewind.adapters.otlp_logs import send_log_lines
+
+            stops.append(send_log_lines(provider.resource))
         _forget(_OTLP)  # LangFuse's exporter would send these headers too
         if langfuse:
             from tradewind.adapters.langfuse_spans import langfuse_client
 
             stops.append(langfuse_client(provider, text=langfuse_text).shutdown)
     except BaseException:
-        provider.shutdown()
+        Telemetry(stops=stops).close()
         raise
     trace.set_tracer_provider(provider)
     # Without the baggage: each outgoing call would give the caller's entries to another company.

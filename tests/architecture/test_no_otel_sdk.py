@@ -12,6 +12,7 @@ _SETUP = {
     "telemetry_setup.py",
     "langfuse_spans.py",
     "mcp_spans.py",
+    "otlp_logs.py",
     "otlp_spans.py",
     "span_text.py",
 }

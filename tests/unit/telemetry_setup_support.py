@@ -17,7 +17,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import anyio
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord
 from opentelemetry.proto.trace.v1.trace_pb2 import Span
 from telemetry_support import ScriptedBackend, completed
 
@@ -42,11 +44,12 @@ class Request:
 
 
 class Address:
-    """A server that keeps what it gets."""
+    """A server that keeps what it gets, and answers with `status`."""
 
     def __init__(self) -> None:
         self.requests: list[Request] = []
-        requests = self.requests
+        self.status = 200
+        address, requests = self, self.requests
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self) -> None:
@@ -55,7 +58,7 @@ class Address:
                 if headers.get("content-encoding") == "gzip":
                     body = gzip.decompress(body)
                 requests.append(Request(self.path, headers, body))
-                self.send_response(200)
+                self.send_response(address.status)
                 self.end_headers()
 
             def log_message(self, *_: object) -> None:
@@ -68,12 +71,25 @@ class Address:
         """The spans it got, by name; a name that came twice is an error."""
         found: dict[str, Span] = {}
         for request in self.requests:
+            if not request.path.endswith("/traces"):
+                continue
             for resource in ExportTraceServiceRequest.FromString(request.body).resource_spans:
                 for scope in resource.scope_spans:
                     for span in scope.spans:
                         assert span.name not in found
                         found[span.name] = span
         return found
+
+    def lines(self) -> list[LogRecord]:
+        """The log lines it got."""
+        return [
+            line
+            for request in self.requests
+            if request.path == "/v1/logs"
+            for resource in ExportLogsServiceRequest.FromString(request.body).resource_logs
+            for scope in resource.scope_logs
+            for line in scope.log_records
+        ]
 
     def text(self) -> str:
         """Everything it got, to search for a text in any field."""
@@ -104,7 +120,10 @@ def langfuse_env(url: str) -> dict[str, str]:
     }
 
 
-def attributes(span: Span) -> dict[str, str]:
+LOGS_ENV = {"OTEL_LOGS_EXPORTER": "otlp"}
+
+
+def attributes(span: Span | LogRecord) -> dict[str, str]:
     return {entry.key: entry.value.string_value for entry in span.attributes}
 
 

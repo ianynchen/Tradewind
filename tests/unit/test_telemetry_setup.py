@@ -10,6 +10,7 @@ from collections.abc import Iterator
 import pytest
 from telemetry_setup_support import (
     LANGFUSE_SECRET,
+    LOGS_ENV,
     OTLP_KEY,
     Address,
     Ended,
@@ -21,6 +22,7 @@ from telemetry_setup_support import (
 )
 
 _TRACES = "/v1/traces"
+_LOGS = "/v1/logs"
 _LANGFUSE_TRACES = "/api/public/otel/v1/traces"
 _ENGINE_ENV = """
 import subprocess
@@ -296,12 +298,14 @@ def test_a_dead_address_does_not_take_the_last_spans_of_the_other(
 from telemetry_setup_support import run_turn
 telemetry = setup_telemetry(service_name="app")
 run_turn(trace_text=False)
+logging.getLogger("app").warning("line 1")
 telemetry._stops = telemetry._stops[::{order}]
 telemetry.close()
 """,
-        env,
+        env | LOGS_ENV,
     )
     assert set(alive.spans()) == {"turn", "tool: look"}
+    assert len(alive.lines()) == (dead == "langfuse")
 
 
 @pytest.mark.parametrize("fails", [False, True])
@@ -413,7 +417,9 @@ print(trace.get_tracer_provider() is own)
     assert OTLP_KEY not in "\n".join(ended.out)
 
 
-@pytest.mark.parametrize("package", ["opentelemetry.sdk", "langfuse"])
+@pytest.mark.parametrize(
+    "package", ["opentelemetry.sdk", "opentelemetry.instrumentation.logging", "langfuse"]
+)
 def test_without_the_extra_the_error_names_it(
     otlp: Address, langfuse: Address, package: str
 ) -> None:
@@ -424,8 +430,192 @@ try:
 except ConfigError as error:
     print(error)
 """,
-        otlp_env(otlp.url) | langfuse_env(langfuse.url),
+        otlp_env(otlp.url) | langfuse_env(langfuse.url) | LOGS_ENV,
         without=[package],
     )
     [error] = ended.out
     assert "tradewind[telemetry]" in error
+
+
+_ONE_LINE = """
+telemetry = setup_telemetry(service_name="app-1")
+with trace.get_tracer("app").start_as_current_span("work"):
+    logging.getLogger("app.part").warning("line %d", 1, extra={"made_up": "value-1"})
+telemetry.close()
+"""
+
+
+def test_the_log_lines_go_out_only_with_their_setting(otlp: Address, langfuse: Address) -> None:
+    ended = run_program(_ONE_LINE, otlp_env(otlp.url) | langfuse_env(langfuse.url) | LOGS_ENV)
+
+    [line] = otlp.lines()
+    assert line.body.string_value == "line 1"
+    assert line.severity_text == "WARN"
+    assert attributes(line) == {"made_up": "value-1"}
+    span = otlp.spans()["work"]
+    assert (line.trace_id, line.span_id) == (span.trace_id, span.span_id)
+    [request] = [request for request in otlp.requests if request.path == _LOGS]
+    assert b"app-1" in request.body
+    assert request.headers["authorization"] == f"Basic {OTLP_KEY}"
+    assert "line 1" not in langfuse.text()
+    assert ended.err.splitlines() == ["app.part WARNING line 1"]  # the present handler stays
+
+
+@pytest.mark.parametrize("setting", [{}, {"OTEL_LOGS_EXPORTER": "none"}])
+def test_without_their_setting_no_log_line_goes_out(
+    otlp: Address, langfuse: Address, setting: dict[str, str]
+) -> None:
+    run_program(_ONE_LINE, otlp_env(otlp.url) | langfuse_env(langfuse.url) | setting)
+    assert set(otlp.spans()) == {"work"}
+    assert "line 1" not in otlp.text() + langfuse.text()
+
+
+def test_log_lines_without_an_otlp_address_are_one_warning(langfuse: Address) -> None:
+    ended = run_program(
+        """
+from telemetry_setup_support import run_turn
+telemetry = setup_telemetry(service_name="app")
+print(len(logging.getLogger().handlers))
+run_turn(trace_text=False)
+telemetry.close()
+""",
+        langfuse_env(langfuse.url) | LOGS_ENV,
+    )
+    [warning] = _warnings(ended)
+    assert "OTEL_LOGS_EXPORTER" in warning
+    assert "OTEL_EXPORTER_OTLP_ENDPOINT" in warning
+    assert ended.out == ["1"]
+    assert set(langfuse.spans()) == {"turn", "tool: look"}
+
+
+def test_a_dead_address_does_not_make_new_lines_for_itself(otlp: Address) -> None:
+    otlp.status = 401
+    ended = run_program(
+        """
+import time
+logging.getLogger().setLevel(logging.DEBUG)  # the HTTP library writes a line for each request
+logging.getLogger("tradewind").setLevel(logging.WARNING)
+telemetry = setup_telemetry(service_name="app")
+logging.getLogger("app").warning("line 1")
+time.sleep(1)  # some times the delay of the queue
+telemetry.close()
+""",
+        otlp_env(otlp.url) | LOGS_ENV | {"OTEL_BLRP_SCHEDULE_DELAY": "50"},
+    )
+    assert [line.body.string_value for line in otlp.lines()] == ["line 1"]
+    assert "Failed to export logs batch code: 401" in ended.err
+    assert "urllib3" in ended.err
+
+
+def test_the_lines_of_the_telemetry_libraries_stay_here(otlp: Address) -> None:
+    ended = run_program(
+        """
+telemetry = setup_telemetry(service_name="app")
+for name in ("opentelemetry.sdk", "langfuse", "opentelemetry_of_the_app"):
+    logging.getLogger(name).warning("from %s", name)
+telemetry.close()
+""",
+        otlp_env(otlp.url) | LOGS_ENV,
+    )
+    assert [line.body.string_value for line in otlp.lines()] == ["from opentelemetry_of_the_app"]
+    assert len(_warnings(ended)) == 3
+
+
+_ROOT = """
+def root():
+    it = logging.getLogger()
+    return it.level, list(it.handlers), list(it.filters)
+before = root()
+"""
+
+
+def test_after_close_the_root_logger_is_as_before(otlp: Address) -> None:
+    ended = run_program(
+        _ROOT
+        + """
+telemetry = setup_telemetry(service_name="app")
+print(root() == before)
+telemetry.close()
+print(root() == before)
+logging.getLogger("app").warning("too late")
+""",
+        otlp_env(otlp.url) | LOGS_ENV,
+    )
+    assert ended.out == ["False", "True"]
+    assert otlp.lines() == []
+    assert ended.err.splitlines() == ["app WARNING too late"]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"OTEL_BLRP_MAX_EXPORT_BATCH_SIZE": "0"},  # the queue of the log lines raises
+        {"LANGFUSE_SAMPLE_RATE": "not-a-number"},  # LangFuse raises, after the log part
+    ],
+)
+def test_a_setup_that_fails_leaves_no_log_handler_and_no_thread(
+    otlp: Address, langfuse: Address, bad: dict[str, str]
+) -> None:
+    ended = run_program(
+        _ROOT
+        + """
+import threading
+setup_telemetry(service_name="app")
+print(root() == before)
+print([thread.name for thread in threading.enumerate() if "Otel" in thread.name])
+""",
+        otlp_env(otlp.url) | langfuse_env(langfuse.url) | LOGS_ENV | bad,
+    )
+    assert ended.out == ["True", "[]"]
+    [warning] = _warnings(ended)
+    assert "the setup failed (ValueError)" in warning
+
+
+def test_the_process_ends_with_a_dead_address_for_the_log_lines(dead_url: str) -> None:
+    ended = run_program(
+        """
+import time
+telemetry = setup_telemetry(service_name="app")
+logging.getLogger("app").warning("line 1")
+start = time.time()
+telemetry.close(2)
+print(time.time() - start, time.time())
+""",
+        otlp_env(dead_url) | LOGS_ENV,
+    )
+    took, closed_at = map(float, ended.out[0].split())
+    assert took < 3
+    assert ended.at - closed_at < 3
+    assert "Traceback" not in ended.err
+
+
+@pytest.mark.parametrize(
+    ("with_otlp", "with_logs", "with_langfuse", "what"),
+    [
+        (True, True, True, "traces to OTLP, log lines to OTLP, traces to LangFuse"),
+        (True, False, False, "traces to OTLP"),
+        (False, False, True, "traces to LangFuse"),
+        (False, False, False, None),
+    ],
+)
+def test_one_line_says_what_is_on(
+    otlp: Address,
+    langfuse: Address,
+    with_otlp: bool,
+    with_logs: bool,
+    with_langfuse: bool,
+    what: str | None,
+) -> None:
+    env: dict[str, str] = {}
+    env |= otlp_env(otlp.url) if with_otlp else {}
+    env |= LOGS_ENV if with_logs else {}
+    env |= langfuse_env(langfuse.url) if with_langfuse else {}
+    ended = run_program(
+        """
+logging.getLogger("tradewind").setLevel(logging.INFO)
+setup_telemetry(service_name="app").close()
+""",
+        env,
+    )
+    name = "tradewind.adapters.telemetry_setup"
+    assert ended.err.splitlines() == ([f"{name} INFO telemetry: on: {what}"] if what else [])
