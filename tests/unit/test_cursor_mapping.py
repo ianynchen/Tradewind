@@ -325,3 +325,32 @@ def test_launch_local_options_carries_cursor_store_when_isolation_mode_is_on() -
 def test_launch_local_options_raises_when_isolation_mode_is_on_without_a_store() -> None:
     with pytest.raises(ConfigError, match="cursor_store"):
         _launch_local_options(NativeStoreConfig(isolation_mode=True, cursor_store=None))
+
+
+def _custom_tool_message(args: object, provider: str = "custom-user-tools") -> SDKToolUseMessage:
+    # The shape of the installed SDK: the bridge reports a custom tool as type "mcp".
+    return SDKToolUseMessage(
+        type="tool_call",
+        agent_id="agent-1",
+        run_id="run-1",
+        call_id="call-9",
+        name="mcp",
+        status="completed",
+        args={"providerIdentifier": provider, "toolName": "probe", "args": args},
+        result={"content": [{"type": "text", "text": "ok"}]},
+    )
+
+
+def test_a_custom_tool_call_is_stored_with_the_tools_name_and_arguments() -> None:
+    tool_use = sdk_message_items(_custom_tool_message({"x": "a"}))[0]
+
+    assert tool_use.content == {"id": "call-9", "name": "probe", "input": {"x": "a"}}
+
+
+def test_an_mcp_call_of_another_provider_is_stored_as_it_came() -> None:
+    message = _custom_tool_message({"x": "a"}, provider="other")
+
+    tool_use = sdk_message_items(message)[0]
+
+    assert tool_use.content["name"] == "mcp"
+    assert tool_use.content["input"] == message.args

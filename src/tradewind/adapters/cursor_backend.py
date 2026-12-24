@@ -264,13 +264,23 @@ def _tool_result_text(result: object) -> str:
     return json.dumps(result, default=str)
 
 
+# The bridge reports a custom tool as `{type: "mcp", args: {providerIdentifier, toolName, args}}`
+# (cursor_sdk bridge `uI6`, case `mcpToolCall`), so `message.name` is "mcp".
+_CUSTOM_TOOLS_PROVIDER = "custom-user-tools"
+
+
 def _tool_use_and_result(message: SDKToolUseMessage) -> list[NormalizedMessage]:
+    name = message.name
     args = message.args if isinstance(message.args, Mapping) else {}
+    if name == "mcp" and args.get("providerIdentifier") == _CUSTOM_TOOLS_PROVIDER:
+        name = str(args.get("toolName"))
+        inner = args.get("args")
+        args = inner if isinstance(inner, Mapping) else {}
     return [
         NormalizedMessage(
             role="assistant",
             kind="tool_use",
-            content={"id": message.call_id, "name": message.name, "input": dict(args)},
+            content={"id": message.call_id, "name": name, "input": dict(args)},
             native_id=message.call_id,
         ),
         NormalizedMessage(

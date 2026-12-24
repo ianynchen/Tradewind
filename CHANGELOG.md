@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- A Cursor call of a caller's tool is stored as `tool_use` with the tool's name and arguments. Before,
+  the stored name was `mcp` and the input held the bridge's wrapper (`providerIdentifier`, `toolName`).
 - The first open of a session store file asks no name server. Before, yoyo looked the host name up
   once for each migration, so on a machine whose reverse DNS does not answer the first open took
   106 s. yoyo's own log table (`_yoyo_log`) now stays empty; `_tradewind_yoyo_migrations` still

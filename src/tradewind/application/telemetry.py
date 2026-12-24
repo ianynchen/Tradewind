@@ -105,6 +105,49 @@ class ToolSpan:
         self.is_error = is_error
 
 
+class _CallLedger:
+    """Which tool calls of the caller already have a span, matched by tool name
+    (the host does not know the engine's call id, and calls of one tool can run
+    at the same time). A `tool_result` item that no span accounts for is a call
+    the engine refused before the handler."""
+
+    def __init__(self) -> None:
+        self._spanned: dict[str, int] = {}  # calls with a span, their result item not yet seen
+        self._host_denials: dict[str, int] = {}  # of those, denied by the host, event not yet seen
+        self._call_names: dict[str, str] = {}  # tool_use id -> name
+
+    def spanned(self, name: str) -> None:
+        """A span was made for a call of `name`."""
+        self._spanned[name] = self._spanned.get(name, 0) + 1
+
+    def host_denied(self, name: str) -> None:
+        """The host made the span of a denied call of `name`."""
+        self.spanned(name)
+        self._host_denials[name] = self._host_denials.get(name, 0) + 1
+
+    def event_denied(self, name: str) -> bool:
+        """A denial event of `name`: True when the host's span does not cover it."""
+        if self._host_denials.get(name, 0) > 0:
+            self._host_denials[name] -= 1
+            return False
+        self.spanned(name)
+        return True
+
+    def tool_use(self, call_id: str, name: str) -> None:
+        self._call_names[call_id] = name
+
+    def refused(self, call_id: str, is_error: bool) -> str | None:
+        """The result item of a call: the tool's name when no span accounts for an
+        error result (the engine refused the call), else None."""
+        name = self._call_names.pop(call_id, None)
+        if name is None:
+            return None
+        if self._spanned.get(name, 0) > 0:
+            self._spanned[name] -= 1
+            return None
+        return name if is_error else None
+
+
 class TurnTrace:
     """The span of one turn, and of each tool call in it. Never raises: each
     method logs its own error, and a trace that failed to start does nothing
@@ -117,14 +160,14 @@ class TurnTrace:
 
     def __init__(self, *, session_id: str, turn_id: str, backend: str, model: ModelSpec) -> None:
         self.caller_tools: Callable[[str], bool] = lambda _name: False
+        # Claude names a caller's tool with a prefix, so a bare name is its own tool.
+        self._prefixed_callers = backend == "claude"
         self._span: trace.Span | None = None
         self._tracer: trace.Tracer | None = None
         # Every tool span not yet ended; the turn ends them before its own span.
         self._open_tools: set[trace.Span] = set()
         self._engine_tools: dict[str, trace.Span] = {}  # by tool_use id
-        self._caller_call_ids: set[str] = set()
-        # Denials the tool host already made a span for, waiting for their event.
-        self._host_denials: dict[str, int] = {}
+        self._ledger = _CallLedger()
         try:
             attributes: dict[str, AttributeValue] = {
                 "gen_ai.operation.name": "invoke_agent",
@@ -165,6 +208,7 @@ class TurnTrace:
         child of the turn span. The block's own exception (also a
         `CancelledError`) passes through unchanged and marks the span failed."""
         outcome = ToolSpan()
+        self._ledger.spanned(name)
         span = self._start_tool(name)
         token = self._attach(span)
         try:
@@ -180,10 +224,14 @@ class TurnTrace:
         """The tool host's own broker denied a call of `name`: one zero-length
         span, and the matching `PermissionRequested` makes none."""
         try:
-            self._host_denials[name] = self._host_denials.get(name, 0) + 1
+            self._ledger.host_denied(name)
             self._instant_tool(name, is_error=True, denied=True)
         except Exception:
             _logger.exception("telemetry: a denied tool span could not be made")
+
+    def counted(self, name: str) -> None:
+        """A call of `name` that needs no span (the result tool): its result item makes none."""
+        self._ledger.spanned(name)
 
     def observe(self, event: Event) -> None:
         """Make the spans that the events of the engine show. A tool of the
@@ -201,32 +249,40 @@ class TurnTrace:
         name = event.tool_name.removeprefix(_CALLER_TOOL_PREFIX)
         if event.verdict != "deny" or not self.caller_tools(name):
             return
-        if self._host_denials.get(name, 0) > 0:
-            self._host_denials[name] -= 1
-            return
-        self._instant_tool(name, is_error=True, denied=True)
+        if self._ledger.event_denied(name):
+            self._instant_tool(name, is_error=True, denied=True)
 
     def _observe_item(self, event: ItemCompleted) -> None:
         message = event.message
         content = cast("Mapping[str, object]", message.content)
         if message.kind == "tool_use":
             call_id, name = str(content.get("id")), str(content.get("name"))
-            name = name.removeprefix(_CALLER_TOOL_PREFIX)
-            if self.caller_tools(name):
-                self._caller_call_ids.add(call_id)
+            caller_name = self._caller_name(name)
+            if caller_name is not None:
+                self._ledger.tool_use(call_id, caller_name)
             else:
                 span = self._start_tool(name)
                 if span is not None:
                     self._engine_tools[call_id] = span
         elif message.kind == "tool_result":
-            call_id = str(content.get("tool_use_id"))
-            self._caller_call_ids.discard(call_id)
+            call_id, is_error = str(content.get("tool_use_id")), bool(content.get("is_error"))
             span = self._engine_tools.pop(call_id, None)
             if span is not None:
-                self._end_tool(span, bool(content.get("is_error")))
+                self._end_tool(span, is_error)
+            else:
+                refused = self._ledger.refused(call_id, is_error)
+                if refused is not None:
+                    self._instant_tool(refused, is_error=True)
         elif message.kind in _ONE_ITEM_TOOLS:
             failed = content.get("status") in _FAILED_STATUSES
             self._instant_tool(message.kind, is_error=failed)
+
+    def _caller_name(self, item_name: str) -> str | None:
+        """The name of a caller's tool that an item names, or None for the engine's own tool."""
+        name = item_name.removeprefix(_CALLER_TOOL_PREFIX)
+        if self._prefixed_callers and name == item_name:
+            return None
+        return name if self.caller_tools(name) else None
 
     def _start_tool(self, name: str, at: int | None = None) -> trace.Span | None:
         """Start a tool span (at `at` ns, else now) under the turn span; None when

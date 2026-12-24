@@ -10,7 +10,12 @@ import logging
 from pathlib import Path
 from typing import ClassVar
 
+import anyio
 import pytest
+from anyio.streams.buffered import BufferedByteReceiveStream
+from cursor_sdk import SDKToolUseMessage
+from mcp.client._memory import InMemoryTransport
+from mcp.server.mcpserver import MCPServer
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import StatusCode
@@ -23,6 +28,7 @@ from telemetry_support import (  # noqa: F401
     spans,
 )
 
+from tradewind.adapters.cursor_backend import sdk_message_items
 from tradewind.application.client import Tradewind
 from tradewind.application.config import TradewindConfig
 from tradewind.application.telemetry import Tokens, TurnEnd, TurnTrace, tokens
@@ -32,12 +38,14 @@ from tradewind.domain.events import Event, ItemCompleted, PermissionRequested, T
 from tradewind.domain.models import (
     ApiKeyAuth,
     BackendName,
+    McpServerDef,
     ModelSpec,
     NormalizedMessage,
     Profile,
     SessionOptions,
     Tool,
 )
+from tradewind.toolproxy import protocol
 
 _ID = "33333333-3333-3333-3333-333333333333"
 
@@ -448,6 +456,12 @@ class CodexNamedBackend(ScriptBackend):
     name: ClassVar[BackendName] = "codex"
 
 
+class ClaudeNamedBackend(ScriptBackend):
+    """On Claude only a name with the prefix `mcp__tradewind__` is a caller's tool."""
+
+    name: ClassVar[BackendName] = "claude"
+
+
 def _tool(name: str, handler) -> Tool:  # type: ignore[no-untyped-def]
     return Tool(name=name, description=name, input_schema={"type": "object"}, handler=handler)
 
@@ -640,7 +654,12 @@ async def test_a_denied_caller_tool_from_the_event_is_one_zero_length_span(
         yield PermissionRequested(tool_name="probe", tool_input={"q": MARKER}, verdict="deny")
         yield _result("c1", is_error=True)
 
-    await _run_script(tmp_path, script, SessionOptions(tools=[_tool("probe", handler)]))
+    await _run_script(
+        tmp_path,
+        script,
+        SessionOptions(tools=[_tool("probe", handler)]),
+        backend_class=ClaudeNamedBackend,
+    )
 
     [turn] = spans.turns()
     [tool] = _tool_spans(spans)
@@ -809,26 +828,113 @@ async def test_each_codex_kind_is_one_zero_length_span_named_by_the_kind(
     assert all(MARKER not in span.to_json() for span in spans.finished())
 
 
+@pytest.mark.parametrize(
+    ("backend_class", "item_name"),
+    [(ClaudeNamedBackend, f"{_PREFIX}probe"), (ScriptBackend, "probe")],
+)
 async def test_the_items_of_a_caller_tool_next_to_its_host_call_are_one_span(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+    backend_class: type[ScriptBackend],
+    item_name: str,
+) -> None:
+    async def handler(**_: object) -> str:
+        return "ok"
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        yield _use("c1", item_name, q=MARKER)
+        await ctx.tools.call("probe", {})
+        yield _result("c1")
+
+    await _run_script(
+        tmp_path,
+        script,
+        SessionOptions(tools=[_tool("probe", handler)]),
+        backend_class=backend_class,
+    )
+
+    assert [span.name for span in _tool_spans(spans)] == ["tool: probe"]
+
+
+async def test_on_claude_a_bare_name_is_the_engines_own_tool_also_when_the_caller_has_the_same(
     spans: SpanLog,  # noqa: F811
     tmp_path: Path,
 ) -> None:
     async def handler(**_: object) -> str:
         return "ok"
 
-    async def script(ctx):  # type: ignore[no-untyped-def]
-        # Claude: the handler runs, and the items name the tool with the prefix.
+    async def script(ctx):  # type: ignore[no-untyped-def]  # noqa: ARG001
+        yield _use("e", "Read")
+        yield _result("e")
+
+    await _run_script(
+        tmp_path,
+        script,
+        SessionOptions(tools=[_tool("Read", handler)]),
+        backend_class=ClaudeNamedBackend,
+    )
+
+    [tool] = _tool_spans(spans)
+    assert tool.name == "tool: Read"
+    assert _attrs(tool)["tradewind.is_error"] is False
+
+
+async def test_a_call_the_engine_refuses_before_the_handler_is_one_error_span(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    async def handler(**_: object) -> str:
+        raise AssertionError("a refused call must not run")
+
+    async def script(ctx):  # type: ignore[no-untyped-def]  # noqa: ARG001
+        # Claude: the SDK refuses invalid arguments, or the round cap does.
         yield _use("c1", f"{_PREFIX}probe", q=MARKER)
-        await ctx.tools.call("probe", {})
-        yield _result("c1")
-        # Codex and others: the bare name.
-        yield _use("c2", "probe")
-        await ctx.tools.call("probe", {})
-        yield _result("c2")
+        yield _result("c1", is_error=True)
 
-    await _run_script(tmp_path, script, SessionOptions(tools=[_tool("probe", handler)]))
+    await _run_script(
+        tmp_path,
+        script,
+        SessionOptions(tools=[_tool("probe", handler)]),
+        backend_class=ClaudeNamedBackend,
+    )
 
-    assert [span.name for span in _tool_spans(spans)] == ["tool: probe", "tool: probe"]
+    [tool] = _tool_spans(spans)
+    assert _attrs(tool)["tradewind.is_error"] is True
+    assert "tradewind.denied" not in _attrs(tool)
+    assert tool.start_time == tool.end_time
+    assert tool.status.status_code == StatusCode.ERROR
+
+
+@pytest.mark.parametrize("refused_first", [True, False])
+async def test_one_refused_one_ok_and_one_failed_call_of_the_same_tool_are_three_spans(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+    refused_first: bool,
+) -> None:
+    async def handler(*, fail: bool = False) -> str:
+        if fail:
+            raise ValueError("boom")
+        return "ok"
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        name = f"{_PREFIX}probe"
+        for call_id in ("r", "s", "f"):
+            yield _use(call_id, name)
+        await asyncio.gather(ctx.tools.call("probe", {}), ctx.tools.call("probe", {"fail": True}))
+        results = [_result("r", is_error=True), _result("s"), _result("f", is_error=True)]
+        for item in results if refused_first else reversed(results):
+            yield item
+
+    await _run_script(
+        tmp_path,
+        script,
+        SessionOptions(tools=[_tool("probe", handler)]),
+        backend_class=ClaudeNamedBackend,
+    )
+
+    flags = sorted(_attrs(span)["tradewind.is_error"] for span in _tool_spans(spans))
+    assert flags == [False, True, True]
+    assert not any("tradewind.denied" in _attrs(span) for span in _tool_spans(spans))
 
 
 async def test_the_result_tool_makes_no_span(
@@ -838,9 +944,12 @@ async def test_the_result_tool_makes_no_span(
     schema = {"type": "object", "properties": {"a": {"type": "string"}}}
 
     async def script(ctx):  # type: ignore[no-untyped-def]
+        await ctx.tools.call(RESULT_TOOL_NAME, {"a": 1})  # invalid: an error result
+        yield _use("r", RESULT_TOOL_NAME, a=1)
+        yield _result("r", is_error=True)
         await ctx.tools.call(RESULT_TOOL_NAME, {"a": "x"})
-        yield _use("r", RESULT_TOOL_NAME, a="x")
-        yield _result("r")
+        yield _use("r2", RESULT_TOOL_NAME, a="x")
+        yield _result("r2")
 
     backend = ScriptBackend(_profile(), script)
     backend.uses_result_tool = True  # type: ignore[misc]
@@ -940,7 +1049,114 @@ async def test_no_tool_text_is_on_any_span(spans: SpanLog, tmp_path: Path) -> No
         yield _result("e", is_error=True)
         yield PermissionRequested(tool_name="probe", tool_input={"q": MARKER}, verdict="deny")
 
-    await _run_script(tmp_path, script, SessionOptions(tools=[_tool("probe", handler)]))
+    await _run_script(
+        tmp_path,
+        script,
+        SessionOptions(tools=[_tool("probe", handler)]),
+        backend_class=ClaudeNamedBackend,
+    )
 
     assert _tool_spans(spans)
     assert all(MARKER not in span.to_json() for span in spans.finished())
+
+
+async def test_a_tool_of_a_callers_mcp_server_is_one_span_with_its_items(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server: MCPServer = MCPServer("fake-mcp")
+
+    @server.tool()
+    async def echo(text: str) -> str:
+        return f"echo:{text}"
+
+    monkeypatch.setattr(
+        "tradewind.application.tool_host.stdio_client", lambda _params: InMemoryTransport(server)
+    )
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        yield _use("m", f"{_PREFIX}mcp__fake__echo", text=MARKER)
+        await ctx.tools.call("mcp__fake__echo", {"text": MARKER})
+        yield _result("m")
+
+    mcp_server = McpServerDef(name="fake", transport="stdio", command=["fake-mcp-command"])
+    await _run_script(
+        tmp_path,
+        script,
+        SessionOptions(mcp_servers=[mcp_server]),
+        backend_class=ClaudeNamedBackend,
+    )
+
+    [turn] = spans.turns()
+    [tool] = _tool_spans(spans)
+    assert tool.name == "tool: mcp__fake__echo"
+    assert _child_of(tool, turn)
+
+
+async def test_a_call_over_the_socket_is_one_span_and_current_in_its_shielded_handler(
+    spans: SpanLog,  # noqa: F811
+) -> None:
+    seen: list[trace.Span] = []
+
+    async def handler(**_: object) -> str:
+        seen.append(trace.get_current_span())
+        return "ok"
+
+    turn_trace = TurnTrace(session_id="s", turn_id="t", backend="codex", model=ModelSpec(model="m"))
+    host = ToolHost([_tool("probe", handler)], [], str, trace=turn_trace)
+    turn_trace.caller_tools = host.serves
+    socket_path = await host.serve_socket()
+    try:
+        stream = await anyio.connect_unix(socket_path)
+        async with stream:
+            request = protocol.CallRequest(name="probe", arguments={})
+            await stream.send((protocol.encode_request(request) + "\n").encode("utf-8"))
+            with anyio.fail_after(5):
+                line = await BufferedByteReceiveStream(stream).receive_until(
+                    b"\n", protocol.MAX_LINE_BYTES
+                )
+        assert protocol.decode_response(line.decode()) == protocol.CallResponse(
+            content="ok", is_error=False
+        )
+    finally:
+        await host.stop_socket()
+    turn_trace.end(TurnEnd("completed", "end_turn", {}, None))
+
+    [turn] = spans.turns()
+    [tool] = _tool_spans(spans)
+    assert _child_of(tool, turn)
+    assert seen[0].get_span_context().span_id == tool.context.span_id
+
+
+async def test_a_cursor_custom_tool_item_and_its_host_call_are_one_span(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    async def handler(**_: object) -> str:
+        return "ok"
+
+    message = SDKToolUseMessage(
+        type="tool_call",
+        agent_id="a",
+        run_id="r",
+        call_id="k1",
+        name="mcp",
+        status="completed",
+        args={
+            "providerIdentifier": "custom-user-tools",
+            "toolName": "probe",
+            "args": {"q": MARKER},
+        },
+        result={"content": [{"type": "text", "text": "ok"}]},
+    )
+
+    async def script(ctx):  # type: ignore[no-untyped-def]
+        await ctx.tools.call("probe", {"q": MARKER})
+        for item in sdk_message_items(message):
+            yield ItemCompleted(message=item)
+
+    await _run_script(tmp_path, script, SessionOptions(tools=[_tool("probe", handler)]))
+
+    [tool] = _tool_spans(spans)
+    assert tool.name == "tool: probe"

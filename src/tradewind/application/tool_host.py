@@ -614,6 +614,8 @@ class ToolHost:
         the tool."""
         if name == RESULT_TOOL_NAME and self._result_validator is not None:
             # Structural pass-through (05 §2.3): never asks the broker.
+            if self._trace is not None:
+                self._trace.counted(name)
             return self._submit_result(self._result_validator, arguments)
         if name not in self._tools and name not in self._mcp_targets:
             return ToolOutcome(content=f"unknown tool: {name!r}", is_error=True)
