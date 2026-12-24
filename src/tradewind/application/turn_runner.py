@@ -782,6 +782,7 @@ class TurnRunner:
             # A manual compaction (or an in-process turn the store hasn't
             # rejected yet) holds the session (FR-5.8 B3 / I-5).
             raise TurnInProgress(f"session {session_id!r} is busy (turn or compaction in flight)")
+        effective_system_prompt = _effective_system_prompt(session_row, overrides)
         await anyio.to_thread.run_sync(self._store.begin_turn, session_id, turn_id, None)
         self._busy.add(session_id)
         started = time.monotonic()
@@ -793,7 +794,7 @@ class TurnRunner:
             trace_text=self._config.trace_text,
         )
         # At the start, so a turn that fails early has its input too.
-        turn_trace.input(_effective_system_prompt(session_row, overrides), prompt)
+        turn_trace.input(effective_system_prompt, prompt)
 
         terminal_status: TurnStatus | None = None
         end_reason: EndReason | None = None
@@ -937,7 +938,6 @@ class TurnRunner:
                 if finished:
                     last_turn_usage = finished[-1].usage
                     last_turn_id = finished[-1].turn_id
-            effective_system_prompt = _effective_system_prompt(session_row, overrides)
             if (
                 session_row.native_session_id is not None
                 and backend.capabilities().supports_transcript_read
