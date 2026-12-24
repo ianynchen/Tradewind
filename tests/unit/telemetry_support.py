@@ -1,9 +1,10 @@
 """Shared set-up of the telemetry tests: a private `TracerProvider` with an
-in-memory exporter, and one fake backend with a scripted ending.
+in-memory exporter, a private `MeterProvider` with an in-memory reader, and one
+fake backend with a scripted ending.
 
-The global OpenTelemetry provider can be set once for a process, so the
-fixture never sets it: it swaps `trace.get_tracer` for the test only. Each
-test gets its own provider, so no span reaches another test.
+A global OpenTelemetry provider can be set once for a process, so the fixtures
+never set it: they swap `trace.get_tracer` and `metrics.get_meter` for the test
+only. Each test gets its own provider, so nothing reaches another test.
 """
 
 from __future__ import annotations
@@ -13,7 +14,9 @@ from typing import ClassVar
 
 import anyio
 import pytest
-from opentelemetry import trace
+from opentelemetry import metrics, trace
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import HistogramDataPoint, InMemoryMetricReader, Metric
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -54,6 +57,39 @@ def spans(monkeypatch: pytest.MonkeyPatch) -> Iterator[SpanLog]:
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
     yield SpanLog(exporter)
+    provider.shutdown()
+
+
+class MetricLog:
+    """The measurements of one test."""
+
+    def __init__(self, reader: InMemoryMetricReader) -> None:
+        self._reader = reader
+
+    def all(self) -> dict[str, Metric]:
+        """Each metric by its name. A read takes the exemplars out of the SDK."""
+        data = self._reader.get_metrics_data()
+        if data is None:
+            return {}
+        return {
+            metric.name: metric
+            for resource in data.resource_metrics
+            for scope in resource.scope_metrics
+            for metric in scope.metrics
+        }
+
+    def points(self, name: str) -> list[HistogramDataPoint]:
+        """The points of the histogram `name`, one for each set of attributes."""
+        metric = self.all().get(name)
+        return [] if metric is None else list(metric.data.data_points)  # type: ignore[arg-type]
+
+
+@pytest.fixture
+def measured(monkeypatch: pytest.MonkeyPatch) -> Iterator[MetricLog]:
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader], shutdown_on_exit=False)
+    monkeypatch.setattr(metrics, "get_meter", provider.get_meter)
+    yield MetricLog(reader)
     provider.shutdown()
 
 
