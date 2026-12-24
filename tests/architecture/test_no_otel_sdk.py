@@ -1,4 +1,4 @@
-"""The library uses the OpenTelemetry API only. The SDK and the exporters are for the two modules
+"""The library uses the OpenTelemetry API only. The SDK and the exporters are for the modules
 of `setup_telemetry`, which only an application calls."""
 
 import ast
@@ -8,7 +8,13 @@ import pytest
 
 _SRC = Path(__file__).resolve().parents[2] / "src"
 _FORBIDDEN = ("opentelemetry.sdk", "opentelemetry.exporter")
-_SETUP = {"telemetry_setup.py", "span_text.py"}
+_SETUP = {
+    "telemetry_setup.py",
+    "langfuse_spans.py",
+    "mcp_spans.py",
+    "otlp_spans.py",
+    "span_text.py",
+}
 
 
 def forbidden_imports(source: str) -> list[str]:

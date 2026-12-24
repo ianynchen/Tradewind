@@ -145,7 +145,7 @@ run_turn(
 )
 try:
     with trace.get_tracer("app").start_as_current_span(
-        "step", attributes={{"gen_ai.operation.name": "chat"}}
+        "step", attributes={{"gen_ai.operation.name": "chat", "error.message": "MARK-message"}}
     ):
         raise ValueError("MARK-error")
 except ValueError:
@@ -156,7 +156,7 @@ telemetry.close()
     )
 
     for at, text in ((otlp, otel_text), (langfuse, langfuse_text)):
-        for place in ("prompt", "answer", "input", "result", "error"):
+        for place in ("prompt", "answer", "input", "result", "error", "message"):
             assert (f"MARK-{place}" in at.text()) is text, place
         assert ("MARK" in at.text()) is text
         spans = at.spans()
@@ -281,8 +281,9 @@ print(time.time() - start, time.time())
 
 
 @pytest.mark.parametrize("dead", ["otlp", "langfuse"])
+@pytest.mark.parametrize("order", [1, -1])  # the order in which the stops start
 def test_a_dead_address_does_not_take_the_last_spans_of_the_other(
-    dead_url: str, otlp: Address, dead: str
+    dead_url: str, otlp: Address, dead: str, order: int
 ) -> None:
     alive = otlp
     env = (
@@ -291,10 +292,11 @@ def test_a_dead_address_does_not_take_the_last_spans_of_the_other(
         else otlp_env(alive.url) | langfuse_env(dead_url)
     )
     run_program(
-        """
+        f"""
 from telemetry_setup_support import run_turn
 telemetry = setup_telemetry(service_name="app")
 run_turn(trace_text=False)
+telemetry._stops = telemetry._stops[::{order}]
 telemetry.close()
 """,
         env,

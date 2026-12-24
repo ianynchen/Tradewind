@@ -2,34 +2,25 @@
 the addresses in the environment.
 
 Tradewind never calls it: an application does, once. The SDK and `langfuse` are in the extra
-`telemetry` and are imported only when an address is set."""
+`telemetry`: this module imports them, and the modules that do, only when an address is set."""
 
 from __future__ import annotations
 
-import base64
 import logging
 import os
 import threading
 import time
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING
 
 from opentelemetry import propagate, trace
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from tradewind.domain.errors import ConfigError
 
-if TYPE_CHECKING:
-    from langfuse import Langfuse
-    from langfuse.types import MaskOtelSpansParams, MaskOtelSpansResult
-    from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import SpanExporter
-
 _logger = logging.getLogger(__name__)
 
 _OTLP = "OTEL_EXPORTER_OTLP_"
 _LANGFUSE = "LANGFUSE_"
-_OPERATION = "gen_ai.operation.name"
 
 
 class Telemetry:
@@ -122,15 +113,18 @@ def _connect(
     provider = TracerProvider(
         resource=Resource.create({SERVICE_NAME: service_name}), shutdown_on_exit=False
     )
-    # The provider first: once it stops the OTLP queue, the flush of LangFuse does not wait for it.
     stops: list[Callable[[], None]] = [provider.shutdown]
     try:
         provider.add_span_processor(BaggageSpanProcessor(ALLOW_ALL_BAGGAGE_KEYS))
         if otlp:
-            _add_otlp(provider, text=otel_text)
+            from tradewind.adapters.otlp_spans import otlp_queue
+
+            provider.add_span_processor(otlp_queue(text=otel_text))
         _forget(_OTLP)  # LangFuse's exporter would send these headers too
         if langfuse:
-            stops.append(_langfuse_client(provider, text=langfuse_text).shutdown)
+            from tradewind.adapters.langfuse_spans import langfuse_client
+
+            stops.append(langfuse_client(provider, text=langfuse_text).shutdown)
     except BaseException:
         provider.shutdown()
         raise
@@ -138,64 +132,3 @@ def _connect(
     # Without the baggage: each outgoing call would give the caller's entries to another company.
     propagate.set_global_textmap(TraceContextTextMapPropagator())
     return stops
-
-
-def _add_otlp(provider: TracerProvider, *, text: bool) -> None:
-    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-
-    from tradewind.adapters.span_text import QueueWithoutMcp, WithoutText
-
-    exporter = OTLPSpanExporter()
-    provider.add_span_processor(QueueWithoutMcp(exporter if text else WithoutText(exporter)))
-
-
-def _langfuse_client(provider: TracerProvider, *, text: bool) -> Langfuse:
-    from langfuse import Langfuse
-    from langfuse.span_filter import is_default_export_span
-
-    from tradewind.adapters.span_text import WithoutText, is_from_mcp
-
-    exporter: SpanExporter | None = None  # the library makes its own
-    if not text:
-        # `mask_otel_spans` cannot reach an exception's message, and the upload of media in a
-        # text comes before each hook.
-        os.environ[f"{_LANGFUSE}MEDIA_UPLOAD_ENABLED"] = "false"
-        exporter = WithoutText(_langfuse_exporter())
-    return Langfuse(
-        tracer_provider=provider,
-        should_export_span=lambda span: is_default_export_span(span) and not is_from_mcp(span),
-        mask_otel_spans=_let_turns_show_their_cost,
-        span_exporter=exporter,
-    )
-
-
-def _let_turns_show_their_cost(*, params: MaskOtelSpansParams) -> MaskOtelSpansResult:
-    """LangFuse's server ignores the model, the tokens and the cost of an `invoke_agent` span, so a
-    generation goes there without that name."""
-    from langfuse.types import MaskOtelSpansResult, OtelSpanPatch
-
-    without_name = OtelSpanPatch(delete_attributes=(_OPERATION,))
-    return MaskOtelSpansResult(
-        span_patches={
-            key: without_name
-            for key, span in params.spans.items()
-            if span.attributes.get(_OPERATION) == "invoke_agent"
-            and span.attributes.get("langfuse.observation.type") == "generation"
-        }
-    )
-
-
-def _langfuse_exporter() -> SpanExporter:
-    """The exporter that the library makes when it gets none: it does not give its own away."""
-    from opentelemetry.exporter.otlp.proto.http import Compression
-    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-
-    keys = f"{os.environ[f'{_LANGFUSE}PUBLIC_KEY']}:{os.environ[f'{_LANGFUSE}SECRET_KEY']}"
-    return OTLPSpanExporter(
-        endpoint=os.environ[f"{_LANGFUSE}BASE_URL"].rstrip("/") + "/api/public/otel/v1/traces",
-        headers={
-            "Authorization": "Basic " + base64.b64encode(keys.encode()).decode(),
-            "x-langfuse-ingestion-version": "4",
-        },
-        compression=Compression.Gzip,
-    )

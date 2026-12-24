@@ -378,7 +378,7 @@ forbidden_modules = ["sqlite3", "yoyo", "langchain_anthropic", "claude_agent_sdk
 
 [[tool.importlinter.contracts]]
 # The spans use the OpenTelemetry API only. The SDK and the exporters are for the
-# two modules of `setup_telemetry`, which only an application calls. import-linter
+# modules of `setup_telemetry`, which only an application calls. import-linter
 # sees an external package only by its root, so `opentelemetry.sdk` cannot be named
 # here; tests/architecture/test_no_otel_sdk.py covers it.
 name = "OpenTelemetry only in the telemetry modules"
@@ -388,15 +388,18 @@ forbidden_modules = ["opentelemetry"]
 ignore_imports = [
     "tradewind.application.telemetry -> opentelemetry",
     "tradewind.adapters.telemetry_setup -> opentelemetry",
+    "tradewind.adapters.langfuse_spans -> opentelemetry",
+    "tradewind.adapters.mcp_spans -> opentelemetry",
+    "tradewind.adapters.otlp_spans -> opentelemetry",
     "tradewind.adapters.span_text -> opentelemetry",
 ]
 
 [[tool.importlinter.contracts]]
-name = "LangFuse only in adapters.telemetry_setup"
+name = "LangFuse only in adapters.langfuse_spans"
 type = "forbidden"
 source_modules = ["tradewind"]
 forbidden_modules = ["langfuse"]
-ignore_imports = ["tradewind.adapters.telemetry_setup -> langfuse"]
+ignore_imports = ["tradewind.adapters.langfuse_spans -> langfuse"]
 
 [[tool.importlinter.contracts]]
 name = "Tradewind depends on no project of the fleet"

@@ -1,17 +1,15 @@
-"""What does not leave the process: the text on a span, and the spans of the `mcp` library.
-
-It loads the OpenTelemetry SDK, so only `telemetry_setup` imports it, and only when an address is
-set."""
+"""Takes the text off the spans for an address that must not get it."""
 
 from collections.abc import Mapping, Sequence
 
 from opentelemetry.sdk.trace import Event, ReadableSpan
-from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter, SpanExportResult
+from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from opentelemetry.trace import Link, Status
 from opentelemetry.util.types import AnyValue
 
 from tradewind.application.telemetry import TEXT_ATTRIBUTES
 
+_TEXT = TEXT_ATTRIBUTES | {"error.message"}
 _EXCEPTION_TYPE = "exception.type"
 
 
@@ -55,18 +53,4 @@ def _without_text(span: ReadableSpan) -> ReadableSpan:
 
 
 def _kept(attributes: Mapping[str, AnyValue]) -> dict[str, AnyValue]:
-    return {key: value for key, value in attributes.items() if key not in TEXT_ATTRIBUTES}
-
-
-def is_from_mcp(span: ReadableSpan) -> bool:
-    """The `mcp` library makes a span for each tool call, which has a span of ours already."""
-    scope = span.instrumentation_scope
-    return scope is not None and scope.name == "mcp-python-sdk"
-
-
-class QueueWithoutMcp(BatchSpanProcessor):
-    """The standard queue, for all spans but those of the `mcp` library."""
-
-    def on_end(self, span: ReadableSpan) -> None:
-        if not is_from_mcp(span):
-            super().on_end(span)
+    return {key: value for key, value in attributes.items() if key not in _TEXT}
