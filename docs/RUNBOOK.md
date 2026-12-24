@@ -309,7 +309,12 @@ library) — they are read only by the test files that need real credentials to 
 ## Telemetry (FR-13)
 
 Tradewind makes spans with the OpenTelemetry API and never sets up an SDK, an exporter or a log
-handler. The application does that. With no SDK the spans do nothing.
+handler. The application does that. With no SDK the spans do nothing. The instrumentation scope of
+each span is `tradewind`: an exporter that wants only these spans filters by it.
+
+`gen_ai.conversation.id` is the Tradewind session id. LangFuse takes it as its session for each span
+that has no `langfuse.session.id`, so an application that groups by something else sets
+`langfuse.session.id` on every span, the `turn` spans included.
 
 ```python
 from opentelemetry import trace
@@ -351,7 +356,7 @@ A failed turn has span status ERROR with no description.
 | `gen_ai.operation.name`, `gen_ai.tool.name` | `execute_tool`; the tool name |
 | `langfuse.observation.type` | `tool` |
 | `tradewind.is_error` | true or false, when the call ended with a result |
-| `tradewind.denied` | true for a call that policy denied (a zero-length span) |
+| `tradewind.denied` | true for a denied call of a caller's tool (a zero-length span). An engine's own tool that was denied has only `tradewind.is_error` |
 
 A caller's tool is current inside its handler, so a span that the handler makes is a child of the
 tool span. The tools of a Codex engine (command, file change, web search) come as one
