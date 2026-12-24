@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from opentelemetry import metrics
+from opentelemetry.sdk.metrics import Histogram
 from opentelemetry.sdk.metrics.export import HistogramDataPoint
 from telemetry_support import (  # noqa: F401
     MARKER,
@@ -16,6 +19,7 @@ from telemetry_support import (  # noqa: F401
     SpanLog,
     completed,
     failed,
+    fresh_instruments,
     measured,
     spans,
 )
@@ -344,6 +348,85 @@ async def test_no_id_and_no_text_is_on_a_metric(
         assert value not in data
 
 
+def _turn_with_a_tool() -> None:
+    turn_trace = TurnTrace(
+        session_id="s", turn_id="t", backend="claude", model=ModelSpec(model="m")
+    )
+    with turn_trace.tool("probe", {}):
+        pass
+    turn_trace.end(TurnEnd("completed", "end_turn", {}, None))
+
+
+@pytest.mark.usefixtures("fresh_instruments")
+def test_many_turns_with_no_sdk_make_one_meter(monkeypatch: pytest.MonkeyPatch) -> None:
+    # With no provider set, the API keeps each meter it gives for ever.
+    made: list[object] = []
+    real = metrics.get_meter
+
+    def counting(name: str, version: str = "") -> metrics.Meter:
+        made.append(name)
+        return real(name, version)
+
+    monkeypatch.setattr(metrics, "get_meter", counting)
+    for _ in range(50):
+        _turn_with_a_tool()
+
+    assert made == ["tradewind"]
+
+
+def test_a_provider_set_after_the_first_turn_gets_the_later_turns() -> None:
+    # A new process: the global provider can be set once only.
+    program = f"""
+from opentelemetry import metrics
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from telemetry_support import MetricLog
+from test_turn_metrics import _turn_with_a_tool
+
+_turn_with_a_tool()
+reader = InMemoryMetricReader()
+metrics.set_meter_provider(MeterProvider(metric_readers=[reader]))
+_turn_with_a_tool()
+_turn_with_a_tool()
+found = MetricLog(reader).all()
+print([found[name].data.data_points[0].count for name in ({_TURN!r}, {_TOOL!r})])
+"""
+    done = subprocess.run(
+        [sys.executable, "-c", program],
+        cwd=Path(__file__).parent,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert (done.returncode, done.stdout.strip()) == (0, "[2, 2]"), done.stderr
+
+
+@pytest.mark.usefixtures("measured")
+async def test_a_measurement_that_fails_does_not_reach_the_turn(
+    spans: SpanLog,  # noqa: F811
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def broken(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("record down")
+
+    monkeypatch.setattr(Histogram, "record", broken)
+
+    session = await _session(tmp_path, ScriptedBackend(_profile(), [completed()]))
+
+    with caplog.at_level(logging.ERROR, logger="tradewind"):
+        result = await session.run("hi")
+
+    [line] = [record for record in caplog.records if record.name.startswith("tradewind")]
+    assert result.status == "completed"
+    assert line.levelno == logging.ERROR
+    assert "record down" in caplog.text
+    assert len(spans.turns()) == 1
+
+
+@pytest.mark.usefixtures("fresh_instruments")
 async def test_an_error_in_the_metrics_does_not_reach_the_turn(
     spans: SpanLog,  # noqa: F811
     tmp_path: Path,

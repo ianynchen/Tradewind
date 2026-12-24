@@ -21,6 +21,7 @@ from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+from tradewind.application import turn_metrics
 from tradewind.application.config import NativeStoreConfig
 from tradewind.application.ports import Backend, TurnContext
 from tradewind.domain.errors import Unsupported
@@ -85,7 +86,18 @@ class MetricLog:
 
 
 @pytest.fixture
-def measured(monkeypatch: pytest.MonkeyPatch) -> Iterator[MetricLog]:
+def fresh_instruments() -> Iterator[None]:
+    """The test makes its own instruments, and leaves none to the next test."""
+    turn_metrics._instruments.cache_clear()
+    yield
+    turn_metrics._instruments.cache_clear()
+
+
+@pytest.fixture
+def measured(
+    fresh_instruments: None,  # noqa: ARG001
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[MetricLog]:
     reader = InMemoryMetricReader()
     provider = MeterProvider(metric_readers=[reader], shutdown_on_exit=False)
     monkeypatch.setattr(metrics, "get_meter", provider.get_meter)
