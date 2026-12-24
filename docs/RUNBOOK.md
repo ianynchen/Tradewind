@@ -308,10 +308,11 @@ library) — they are read only by the test files that need real credentials to 
 
 ## Telemetry (FR-13)
 
-Tradewind makes spans with the OpenTelemetry API. With no SDK they do nothing. The instrumentation
-scope of each span is `tradewind`. `Tradewind` never sets up an SDK by itself. An application that
-wants the spans calls `setup_telemetry` once. Do not set another tracer provider: a second one is
-a `ConfigError`.
+Tradewind makes spans and metrics with the OpenTelemetry API. With no SDK they do nothing. Their
+instrumentation scope is `tradewind`. `Tradewind` never sets up an SDK by itself. An application that
+wants them sent calls `setup_telemetry` once. Do not set another tracer provider: a second one is
+a `ConfigError`. Do not set another meter provider: the first one stays, and the SDK writes one
+warning ("Overriding of current MeterProvider is not allowed").
 
 `gen_ai.conversation.id` is the Tradewind session id. LangFuse takes it as its session for each span
 that has no `langfuse.session.id`, so an application that groups by something else sets
@@ -327,8 +328,8 @@ The settings are the standard variables of OpenTelemetry and LangFuse. Set the o
 you use, before the program starts. An address with no variable gets nothing. With no address at all,
 `setup_telemetry` loads no SDK, starts no thread and gives an object that does nothing.
 
-- `OTEL_EXPORTER_OTLP_ENDPOINT` is required for the OTLP address. `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`
-  or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` alone switches nothing on.
+- `OTEL_EXPORTER_OTLP_ENDPOINT` is required for the OTLP address. `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`,
+  `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` alone switches nothing on.
 - `LANGFUSE_BASE_URL` is required for LangFuse: LangFuse's own default (the EU cloud) does not apply, and
   `LANGFUSE_HOST` is not read. With one or two of `LANGFUSE_BASE_URL`, `LANGFUSE_PUBLIC_KEY` and
   `LANGFUSE_SECRET_KEY` set, you get one warning that names the missing ones, and LangFuse gets nothing.
@@ -338,6 +339,8 @@ you use, before the program starts. An address with no variable gets nothing. Wi
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | Fixed. Tradewind sends only this protocol |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | The base address, for example `https://otlp-gateway-prod-eu-west-0.grafana.net/otlp`. No `/v1/traces` at the end | Grafana Cloud: the portal, your stack, **Launch**, the **OpenTelemetry** tile, **Configure**. The host depends on the region of the stack |
 | `OTEL_EXPORTER_OTLP_HEADERS` | `Authorization=Basic%20<base64 of instance ID and token>` | The same page. Generate the token there and copy the `Authorization` line. Write `Basic%20`, not `Basic `: a space is not allowed in this variable |
+| `OTEL_METRICS_EXPORTER` | `none` | Optional. Switches the metrics off. Not set (or `otlp`): they go to the same address. With another value, for example `prometheus`, no metric is sent |
+| `OTEL_METRIC_EXPORT_INTERVAL` | Milliseconds, for example `30000` | Optional. The time between two sends of the metrics. Default: `60000` |
 | `OTEL_LOGS_EXPORTER` | `otlp` | Optional. Sends the log lines to the same address |
 | `LANGFUSE_BASE_URL` | `https://cloud.langfuse.com` (EU), `https://us.cloud.langfuse.com` (US), `https://jp.cloud.langfuse.com` (Japan), `https://hipaa.cloud.langfuse.com` (HIPAA), or your own server | The region of your LangFuse project |
 | `LANGFUSE_PUBLIC_KEY` | The **project ID**, for example `cm0example0project0id` | In the address of the project page: `https://cloud.langfuse.com/project/<project ID>`. LangFuse now gives a secret key only, so the project ID takes the place of the public key |
@@ -367,7 +370,7 @@ finally:
     telemetry.close(seconds=2)
 ```
 
-Use `try ... finally`: without `close`, the spans and lines that wait are lost, also when a server fails
+Use `try ... finally`: without `close`, the spans, measurements and lines that wait are lost, also when a server fails
 at its start. `close` blocks its thread: call it last, after the turns have ended.
 
 (The test `test_the_runbook_example_sends_to_both_addresses` runs both blocks, with two local
@@ -375,16 +378,16 @@ servers in place of the two addresses.)
 
 What each address gets:
 
-| Address | Spans | Headers and keys |
+| Address | What it gets | Headers and keys |
 |---|---|---|
-| OTLP (Grafana Cloud or another) | Every span of the process, also those of the application and of its libraries. Not the spans of the `mcp` library: each tool call has a span of ours already. With `OTEL_LOGS_EXPORTER=otlp` also the log lines | Only `OTEL_EXPORTER_OTLP_*` |
-| LangFuse | The spans that LangFuse's library takes by default: those with a `gen_ai.*` attribute, those of LangFuse's own tracer, and those of known LLM libraries (for example `openinference`, `litellm`, `opentelemetry.instrumentation.openai`). Not the spans of `mcp` | Only the LangFuse sign-in. The OTLP headers never go to LangFuse |
+| OTLP (Grafana Cloud or another) | Every span of the process, also those of the application and of its libraries. Not the spans of the `mcp` library: each tool call has a span of ours already. Also every metric of the process (see "Metrics"). With `OTEL_LOGS_EXPORTER=otlp` also the log lines | Only `OTEL_EXPORTER_OTLP_*` |
+| LangFuse | The spans that LangFuse's library takes by default: those with a `gen_ai.*` attribute, those of LangFuse's own tracer, and those of known LLM libraries (for example `openinference`, `litellm`, `opentelemetry.instrumentation.openai`). Not the spans of `mcp`. No metric and no log line | Only the LangFuse sign-in. The OTLP headers never go to LangFuse |
 
 Also:
 
 - **Context entries.** Each entry of the OpenTelemetry baggage that the caller sets is copied to each
   span as an attribute, to both addresses. Tradewind does not know which entries exist. Put no secret
-  in the baggage. The baggage does not leave the process: only W3C Trace Context is sent in outgoing
+  in the baggage. No entry goes on a metric. The baggage does not leave the process: only W3C Trace Context is sent in outgoing
   calls.
 - **Text.** `otel_text` and `langfuse_text` (default off) let the text go to that address. With a switch
   off, the address gets no text of Tradewind and no exception text: see "Text and `trace_text`" for
@@ -421,7 +424,7 @@ Also:
   is set (with no address nothing is loaded, so the extra is not needed). Any other error is one
   warning with the type of the error, and the program runs without telemetry. A LangFuse address
   with a key missing is one warning, and LangFuse gets nothing.
-  When the setup works, it writes one INFO line that says what is on, for example `telemetry: on: traces to OTLP, log lines to OTLP, traces to LangFuse`. The logger is
+  When the setup works, it writes one INFO line that says what is on, for example `telemetry: on: traces to OTLP, metrics to OTLP, log lines to OTLP, traces to LangFuse`. The logger is
   `tradewind.adapters.telemetry_setup`: the line shows only if the application shows INFO, and with the
   log lines on it goes to the OTLP address too.
 - **What the SDK writes.** For a failed batch the SDK writes several log lines, not one. A header in
@@ -463,6 +466,44 @@ tool span. The tools of a Codex engine (command, file change, web search) come a
 finished item: their spans have zero length. Cursor gives the call and its result together, so
 its spans are near zero length. A call that the engine refused before the handler
 also has a zero-length span.
+
+### Metrics
+
+The setup sends every metric of the process to the OTLP address: the two below, and those that the
+libraries of the application make with OpenTelemetry (for example FastAPI's
+`http.server.request.duration`). LangFuse gets none. Names, units and buckets are the standard's
+([GenAI conventions](https://github.com/open-telemetry/semantic-conventions-genai)).
+
+Both metrics are histograms in seconds. A histogram gives three numbers: how many, how slow (for example,
+95 of 100 turns are faster than 40 s), and how many failed. **The count of the errors is the count of the
+measurements that have `error.type`;** there is no error counter.
+
+| Metric | Attribute | Possible values |
+|---|---|---|
+| `gen_ai.invoke_agent.duration`: each turn that began | `gen_ai.operation.name` | `invoke_agent` |
+| | `gen_ai.provider.name` | `anthropic` (claude), `openai` (codex), `cursor`, `langchain` |
+| | `gen_ai.request.model` | The model id of the profile |
+| | `tradewind.end_reason` | `end_turn`, `max_tokens`, `max_tool_rounds`, `interrupted`, `timeout`, `broker_terminated`; `error` for a failed turn |
+| | `error.type` | `_OTHER` for a failed turn; else the attribute is not there |
+| `gen_ai.execute_tool.duration`: each tool call | `gen_ai.tool.name` | The name of the tool |
+| | `error.type` | `_OTHER` for a call that failed; `denied` for a denied call of a caller's tool; else the attribute is not there |
+
+What to know when you read them:
+
+- **A turn that reached its time limit is not an error.** It has `tradewind.end_reason` = `timeout` and no
+  `error.type`. Count the two values together if you want both.
+- **A denied tool of the engine looks like a failed one.** When the permission rules refuse a tool of the
+  engine itself (for example Claude's `Bash`), its `error.type` is `_OTHER`. Only the caller's own
+  tools give `denied`.
+- **Codex's own tools count with 0 seconds** (command, file change, web search): Codex reports them only
+  when they end. Their count and their errors are right, their latency is not. A Cursor tool is near 0
+  seconds, and a call that was denied or refused before it started has 0 seconds.
+- **From a number to its trace.** A histogram carries example traces (exemplars): the trace id and the span
+  id of a measurement. The SDK keeps one for each bucket of a series, the last one, so not each turn has
+  its example. A trace that the sampler left out is never an example.
+- **No id and no text is an attribute:** each different value would be a new series. The ids are on the spans.
+- **The SDK's own metrics are off.** `OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED=true` switches on the metrics
+  that the SDK makes about its queues and exporters (`otel.sdk.*`).
 
 ### Text and `trace_text`
 

@@ -393,6 +393,7 @@ ignore_imports = [
     "tradewind.adapters.langfuse_spans -> opentelemetry",
     "tradewind.adapters.mcp_spans -> opentelemetry",
     "tradewind.adapters.otlp_logs -> opentelemetry",
+    "tradewind.adapters.otlp_metrics -> opentelemetry",
     "tradewind.adapters.otlp_spans -> opentelemetry",
     "tradewind.adapters.span_text -> opentelemetry",
 ]

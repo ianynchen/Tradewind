@@ -13,6 +13,7 @@ _SETUP = {
     "langfuse_spans.py",
     "mcp_spans.py",
     "otlp_logs.py",
+    "otlp_metrics.py",
     "otlp_spans.py",
     "span_text.py",
 }
