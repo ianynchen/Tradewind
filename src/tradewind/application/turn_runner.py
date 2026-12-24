@@ -44,6 +44,7 @@ from tradewind.application.process_report import (
 )
 from tradewind.application.resume import ResumePlanner
 from tradewind.application.supervisor import WorkSupervisor
+from tradewind.application.telemetry import TurnEnd, TurnTrace
 from tradewind.application.tool_host import RESULT_TOOL_NAME, SHIM_MODULE, ToolHost
 from tradewind.application.web_fetch import FETCH_TOOL_NAME, fetch_tool
 from tradewind.application.workspace_decision import apply_delete, check_backup_dir, resolve
@@ -58,6 +59,7 @@ from tradewind.domain.events import Event, ItemCompleted, TurnCompleted, TurnFai
 from tradewind.domain.models import (
     BuiltinTools,
     CustomizationDecision,
+    EndReason,
     HistoryScope,
     ModelSpec,
     NormalizedMessage,
@@ -758,8 +760,12 @@ class TurnRunner:
             raise TurnInProgress(f"session {session_id!r} is busy (turn or compaction in flight)")
         await anyio.to_thread.run_sync(self._store.begin_turn, session_id, turn_id, None)
         self._busy.add(session_id)
+        turn_trace = TurnTrace(
+            session_id=session_id, turn_id=turn_id, backend=backend.name, model=model_spec
+        )
 
         terminal_status: TurnStatus | None = None
+        end_reason: EndReason | None = None
         final_text: str | None = None
         structured_output: dict[str, object] | None = None
         supervisor_task: asyncio.Task[None] | None = None
@@ -1198,6 +1204,7 @@ class TurnRunner:
                                 )
                             if isinstance(event, TurnCompleted):
                                 terminal_status = event.result.status
+                                end_reason = event.result.end_reason
                                 final_text = event.result.final_text
                                 structured_output = event.result.structured_output
                                 usage = cast("dict[str, object]", event.result.usage)
@@ -1413,6 +1420,9 @@ class TurnRunner:
                 interrupted = timed_out[0] or session_id in self._interrupt_requested
                 terminal_status = "interrupted" if interrupted else "failed"
                 error = None if interrupted else "turn ended without emitting a terminal event"
+            if end_reason is None and terminal_status == "interrupted":
+                end_reason = "timeout" if timed_out[0] else "interrupted"
+            turn_trace.end(TurnEnd(terminal_status, end_reason, usage or {}, cost_usd, error))
             # Shielded: this write must land even if the surrounding task is
             # itself being cancelled (e.g. the caller's own task group is
             # tearing down while this `finally` runs) -- an unfinalized turn
