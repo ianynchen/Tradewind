@@ -370,8 +370,8 @@ finally:
     telemetry.close(seconds=2)
 ```
 
-Use `try ... finally`: without `close`, the spans, measurements and lines that wait are lost, also when a server fails
-at its start. `close` blocks its thread: call it last, after the turns have ended.
+Use `try ... finally`: without `close`, the spans, measurements and lines that wait are lost, also when
+a server fails at its start. `close` blocks its thread: call it last, after the turns have ended.
 
 (The test `test_the_runbook_example_sends_to_both_addresses` runs both blocks, with two local
 servers in place of the two addresses.)
@@ -387,8 +387,8 @@ Also:
 
 - **Context entries.** Each entry of the OpenTelemetry baggage that the caller sets is copied to each
   span as an attribute, to both addresses. Tradewind does not know which entries exist. Put no secret
-  in the baggage. No entry goes on a metric. The baggage does not leave the process: only W3C Trace Context is sent in outgoing
-  calls.
+  in the baggage. No entry goes on a metric. The baggage does not leave the process: only W3C Trace
+  Context is sent in outgoing calls.
 - **Text.** `otel_text` and `langfuse_text` (default off) let the text go to that address. With a switch
   off, the address gets no text of Tradewind and no exception text: see "Text and `trace_text`" for
   what goes and what stays. `telemetry.text` is true when an address
@@ -502,6 +502,8 @@ What to know when you read them:
   id of a measurement. The SDK keeps one for each bucket of a series, the last one, so not each turn has
   its example. A trace that the sampler left out is never an example.
 - **No id and no text is an attribute:** each different value would be a new series. The ids are on the spans.
+- **Sum over the instances.** The SDK gives each start of the process a new `service.instance.id`, which a
+  server such as Grafana Cloud can make a label. A graph over a restart must sum over it.
 - **The SDK's own metrics are off.** `OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED=true` switches on the metrics
   that the SDK makes about its queues and exporters (`otel.sdk.*`).
 
