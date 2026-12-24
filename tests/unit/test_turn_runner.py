@@ -63,6 +63,7 @@ from tradewind.domain.errors import (
     CompactionFailed,
     ConfigError,
     SessionNotFound,
+    TurnExecutionFailed,
     TurnInProgress,
     Unsupported,
 )
@@ -3025,3 +3026,183 @@ async def test_langchain_plain_tool_turn_events_and_mirror_rows_are_unchanged(
         ("tool", "tool_result", {"tool_use_id": "c1", "content": "ok", "is_error": False}),
         ("assistant", "text", {"text": "done"}),
     ]
+
+
+# --- running cost: a backend that reports the native session's running total
+# (Capabilities.reports_running_cost) has it turned into the cost of the turn ---
+
+
+class _RunningCostBackend(_RehomingBackend):
+    """Claude-like fake: each `run()` reports the next scripted running total
+    (None = the turn fails with no total) and the native id for that turn."""
+
+    def __init__(
+        self,
+        profile: Profile,
+        native_config: NativeStoreConfig,
+        turns: list[tuple[float | None, str | None]],
+        *,
+        flag: bool = True,
+    ) -> None:
+        super().__init__(profile, native_config)
+        self._turns = turns
+        self._flag = flag
+
+    def capabilities(self) -> Capabilities:
+        base = super().capabilities()
+        return base.model_copy(update={"reports_running_cost": self._flag})
+
+    async def run(self, ctx: TurnContext) -> AsyncIterator[Event]:
+        total, native_id = self._turns.pop(0)
+        yield TurnStarted(turn_id=ctx.turn_id)
+        if native_id is not None:
+            self._native_ids[ctx.session.session_id] = native_id
+        if total is None:
+            yield TurnFailed(turn_id=ctx.turn_id, error="boom")
+            return
+        yield _completed_with({}, total)
+
+
+async def _costs_of(session: Any, n: int) -> list[float | None]:
+    return [(await session.run(f"p{i}")).cost_usd for i in range(n)]
+
+
+async def test_a_running_total_becomes_the_cost_of_each_turn(tmp_path: Path) -> None:
+    profile = _profile(backend="claude")
+    seen: list[float | None] = []
+
+    def tap(event: Event) -> None:
+        if isinstance(event, TurnCompleted):
+            seen.append(event.result.cost_usd)
+
+    tw = Tradewind(_config(tmp_path, profile, on_event=tap))
+    tw._backends["default"] = _RunningCostBackend(
+        profile, NativeStoreConfig(), [(0.010, "n1"), (0.0105, "n1"), (0.011, "n1")]
+    )
+    session = await tw.create(_VALID_ID, SessionOptions())
+
+    costs = await _costs_of(session, 3)
+
+    assert costs == [pytest.approx(0.010), pytest.approx(0.0005), pytest.approx(0.0005)]
+    assert seen == costs
+    assert (await tw.usage(_VALID_ID)).cost_usd == pytest.approx(0.011)
+
+
+async def test_the_total_survives_a_new_tradewind_on_the_same_store(tmp_path: Path) -> None:
+    profile = _profile(backend="claude")
+    tw = Tradewind(_config(tmp_path, profile))
+    tw._backends["default"] = _RunningCostBackend(
+        profile, NativeStoreConfig(), [(0.010, "n1"), (0.0105, "n1")]
+    )
+    session = await tw.create(_VALID_ID, SessionOptions())
+    await _costs_of(session, 2)
+
+    tw2 = Tradewind(_config(tmp_path, profile))
+    tw2._backends["default"] = _RunningCostBackend(profile, NativeStoreConfig(), [(0.011, "n1")])
+    session2 = await tw2.resume(_VALID_ID)
+    result = await session2.run("p3")
+
+    assert result.cost_usd == pytest.approx(0.0005)
+
+
+async def test_a_failed_turn_without_a_total_leaves_the_total_as_it_was(tmp_path: Path) -> None:
+    profile = _profile(backend="claude")
+    tw = Tradewind(_config(tmp_path, profile))
+    tw._backends["default"] = _RunningCostBackend(
+        profile, NativeStoreConfig(), [(0.010, "n1"), (None, "n1"), (0.0105, "n1")]
+    )
+    session = await tw.create(_VALID_ID, SessionOptions())
+
+    await session.run("p1")
+    with pytest.raises(TurnExecutionFailed):
+        await session.run("p2")
+    third = await session.run("p3")
+
+    assert third.cost_usd == pytest.approx(0.0005)
+
+
+async def test_a_new_native_session_starts_a_new_total(tmp_path: Path) -> None:
+    profile = _profile(backend="claude")
+    tw = Tradewind(_config(tmp_path, profile))
+    tw._backends["default"] = _RunningCostBackend(
+        profile,
+        NativeStoreConfig(),
+        [(0.010, "n1"), (0.0105, "n1"), (0.004, "n2"), (0.005, "n2")],
+    )
+    session = await tw.create(_VALID_ID, SessionOptions())
+
+    costs = await _costs_of(session, 4)
+
+    assert costs[2] == pytest.approx(0.004)
+    assert costs[3] == pytest.approx(0.001)
+
+
+async def test_a_total_is_saved_beside_the_other_native_meta_keys(tmp_path: Path) -> None:
+    profile = _profile(backend="claude")
+    tw = Tradewind(_config(tmp_path, profile))
+    tw._backends["default"] = _RunningCostBackend(
+        profile, NativeStoreConfig(), [(0.010, "n1"), (0.0105, "n1")]
+    )
+    session = await tw.create(_VALID_ID, SessionOptions())
+    await session.run("p1")
+    await anyio.to_thread.run_sync(
+        tw._store.set_native_meta, _VALID_ID, {"keep": "me", "cost_total_usd": 0.010}
+    )
+
+    await session.run("p2")
+
+    row = await anyio.to_thread.run_sync(tw._store.get_session, _VALID_ID)
+    assert row is not None
+    assert row.native_meta == {"keep": "me", "cost_total_usd": 0.0105}
+
+
+async def test_an_interrupted_turn_with_a_total_saves_it(tmp_path: Path) -> None:
+    profile = _profile(backend="claude")
+    tw = Tradewind(_config(tmp_path, profile))
+
+    class _Interrupted(_RunningCostBackend):
+        async def run(self, ctx: TurnContext) -> AsyncIterator[Event]:
+            total, native_id = self._turns.pop(0)
+            yield TurnStarted(turn_id=ctx.turn_id)
+            self._native_ids[ctx.session.session_id] = cast(str, native_id)
+            yield TurnCompleted(
+                result=TurnResult(
+                    turn_id="t",
+                    status="interrupted",
+                    end_reason="interrupted",
+                    final_text="",
+                    usage={},
+                    cost_usd=total,
+                )
+            )
+
+    tw._backends["default"] = _Interrupted(
+        profile, NativeStoreConfig(), [(0.010, "n1"), (0.0105, "n1")]
+    )
+    session = await tw.create(_VALID_ID, SessionOptions())
+
+    first = await session.run("p1")
+    second = await session.run("p2")
+
+    assert first.cost_usd == pytest.approx(0.010)
+    assert second.cost_usd == pytest.approx(0.0005)
+
+
+async def test_a_backend_without_the_flag_keeps_its_cost_and_writes_no_meta(
+    tmp_path: Path,
+) -> None:
+    profile = _profile(backend="claude")
+    tw = Tradewind(_config(tmp_path, profile))
+    tw._backends["default"] = _RunningCostBackend(
+        profile, NativeStoreConfig(), [(0.010, "n1"), (0.0105, "n1")], flag=False
+    )
+
+    def must_not_write(*_a: object, **_k: object) -> None:
+        raise AssertionError("set_native_meta must not be called")
+
+    tw._store.set_native_meta = must_not_write  # type: ignore[method-assign]
+    session = await tw.create(_VALID_ID, SessionOptions())
+
+    costs = await _costs_of(session, 2)
+
+    assert costs == [pytest.approx(0.010), pytest.approx(0.0105)]

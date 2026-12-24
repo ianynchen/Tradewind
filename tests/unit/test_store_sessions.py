@@ -302,6 +302,40 @@ def test_rehome_native_unknown_session_raises_session_not_found(tmp_path: Path) 
         store.rehome_native("does-not-exist", "codex", "native-new")
 
 
+def test_set_native_meta_writes_and_reads_back(tmp_path: Path) -> None:
+    store = SqliteSessionStore(tmp_path / "sessions.db")
+    store.migrate()
+    row = _row()
+    store.create_session(row)
+
+    store.set_native_meta(row.session_id, {"cost_total_usd": 0.5})
+
+    fetched = store.get_session(row.session_id)
+    assert fetched is not None
+    assert fetched.native_meta == {"cost_total_usd": 0.5}
+
+
+def test_set_native_meta_unknown_session_raises_session_not_found(tmp_path: Path) -> None:
+    store = SqliteSessionStore(tmp_path / "sessions.db")
+    store.migrate()
+    with pytest.raises(SessionNotFound):
+        store.set_native_meta("does-not-exist", {"a": 1})
+
+
+def test_rehome_native_to_another_id_clears_native_meta(tmp_path: Path) -> None:
+    store = SqliteSessionStore(tmp_path / "sessions.db")
+    store.migrate()
+    row = _row(backend="claude", native_session_id="native-old")
+    store.create_session(row)
+    store.set_native_meta(row.session_id, {"cost_total_usd": 0.5})
+
+    store.rehome_native(row.session_id, "claude", "native-new")
+
+    fetched = store.get_session(row.session_id)
+    assert fetched is not None
+    assert fetched.native_meta is None
+
+
 # --- content-shape versioning (FR-5.9) ---
 
 

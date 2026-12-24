@@ -1173,6 +1173,8 @@ class ClaudeBackend(Backend):
             # 08: the CLI's file and shell tools, Bash in its sandbox, every
             # call through the gate.
             supports_builtin_tools=True,
+            # The SDK's `total_cost_usd` is the native session's running total.
+            reports_running_cost=True,
         )
 
     def floor_rules(self) -> list[Rule]:

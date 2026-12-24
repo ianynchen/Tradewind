@@ -123,6 +123,9 @@ class Capabilities(BaseModel):
     # Whether the backend can run the engine's own file and shell tools inside
     # a sandbox for a session that sets `SessionOptions.builtin`.
     supports_builtin_tools: bool = False
+    # The backend's `cost_usd` is the running total of the native session
+    # (Claude), not of the turn.
+    reports_running_cost: bool = False
 
 
 class ModelCostTier(BaseModel):

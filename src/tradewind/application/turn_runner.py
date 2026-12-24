@@ -43,6 +43,7 @@ from tradewind.application.process_report import (
     report_event,
 )
 from tradewind.application.resume import ResumePlanner
+from tradewind.application.session_cost import COST_TOTAL_KEY, turn_cost
 from tradewind.application.supervisor import WorkSupervisor
 from tradewind.application.tool_host import RESULT_TOOL_NAME, SHIM_MODULE, ToolHost
 from tradewind.application.web_fetch import FETCH_TOOL_NAME, fetch_tool
@@ -798,6 +799,9 @@ class TurnRunner:
         timed_out = [False]
         usage: dict[str, object] | None = None
         cost_usd: float | None = None
+        # The running total of a backend that reports one (Claude): saved in
+        # `native_meta` after the turn, so the next turn can take the difference.
+        cost_total: float | None = None
         error: str | None = None
 
         # Everything from here on runs with an open turn in the store, so
@@ -1179,6 +1183,20 @@ class TurnRunner:
                                     event,
                                     result=replace(event.result, engine_version=engine_version),
                                 )
+                                if (
+                                    backend.capabilities().reports_running_cost
+                                    and event.result.cost_usd is not None
+                                ):
+                                    cost_total = event.result.cost_usd
+                                    # A replay has no earlier total (new native session).
+                                    last_meta = None if forced_replay else session_row.native_meta
+                                    event = replace(
+                                        event,
+                                        result=replace(
+                                            event.result,
+                                            cost_usd=turn_cost(cost_total, last_meta),
+                                        ),
+                                    )
                             # Gate notices raised since the last event come first.
                             for gate_event in await drain_gate_events():
                                 yield gate_event
@@ -1320,9 +1338,11 @@ class TurnRunner:
                     if take_native_session_id is not None
                     else None
                 )
+                rehomed = False
                 if new_native_session_id is not None and (
                     new_native_session_id != session_row.native_session_id
                 ):
+                    rehomed = True
                     await anyio.to_thread.run_sync(
                         self._store.rehome_native,
                         session_id,
@@ -1330,6 +1350,7 @@ class TurnRunner:
                         new_native_session_id,
                     )
                 elif forced_replay and new_native_session_id is None:
+                    rehomed = True
                     # FR-6.1: the REPLAY landed on a backend that reported
                     # no new native id (langchain, or a degraded turn that
                     # never opened one) -- re-home the row onto the current
@@ -1339,6 +1360,13 @@ class TurnRunner:
                     await anyio.to_thread.run_sync(
                         self._store.rehome_native, session_id, backend.name, None
                     )
+                if cost_total is not None:
+                    # A failed write raises like the re-home above: the turn
+                    # is finalized, the next cost then includes this one.
+                    # A re-home cleared the old meta; keep its other keys otherwise.
+                    meta = {} if rehomed else dict(session_row.native_meta or {})
+                    meta[COST_TOTAL_KEY] = cost_total
+                    await anyio.to_thread.run_sync(self._store.set_native_meta, session_id, meta)
         except BaseException as exc:
             # `GeneratorExit` (the caller abandoning `session.stream()` --
             # `break`/early `aclose()` -- rather than draining it to a

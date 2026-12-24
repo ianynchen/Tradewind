@@ -116,6 +116,19 @@ class SessionStorePort(ABC):
         before the new pair is set, so the old native transcript stays
         locatable (ARCHITECTURE §4).
 
+        A new native session id sets `native_meta` to None.
+
+        Failure modes:
+            SessionNotFound: `session_id` does not exist.
+        """
+        ...
+
+    @abstractmethod
+    def set_native_meta(self, session_id: str, meta: dict[str, object] | None) -> None:
+        """Replace the session's `native_meta` (state of the native session,
+        such as the running cost total). `rehome_native` to another native id
+        sets it to None: the meta belongs to the native session.
+
         Failure modes:
             SessionNotFound: `session_id` does not exist.
         """
