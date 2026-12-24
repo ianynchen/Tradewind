@@ -34,6 +34,8 @@
 
 ### Task 1: The cost of one turn
 
+**Its own PR, merged first** (owner, 2026-12-24): branch `fix/turn-cost` from main, with its own `CHANGELOG.md`, `docs/REQUIREMENTS.md` (FR-10.5) and `docs/ARCHITECTURE.md` lines. Tasks 2 to 5 start from main after that merge.
+
 Checked on 2026-12-23 with CLI and SDK of the lock file: Claude's `total_cost_usd` is the running total of the native session, also in a new process and with other sessions between the turns. Three turns that cost 0.01004, 0.00052 and 0.00051 gave 0.01004, 0.01056 and 0.01107. Tradewind stores each total as the cost of a turn, so `Tradewind.usage()` counts money twice.
 
 **Files:**
@@ -235,6 +237,6 @@ For the three Codex kinds: `command_execution` has the command as input and its 
 - [ ] **Step 2: Run it** — expected: fail. **Implement**, with the `TurnEnd` value that `TurnTrace.end` gets. Run — expected: pass.
 - [ ] **Step 3: Write the live test** (marked `integration`, in the style of `test_claude_live.py`): one Claude session on the subscription with a caller's tool, two turns, an in-memory exporter. It checks: two turn spans; one tool span under the first, and a span made in the handler under it; tokens above zero; and the second turn's cost is less than the first's.
 - [ ] **Step 4: Run** `uv run pytest -m integration tests/integration/test_telemetry_live.py` — expected: pass. Put the output in the report.
-- [ ] **Step 5: Update the documents.** Requirements: one new observability requirement, and FR-10.5's sentence on cost says "of the turn". Architecture: the component, the rule "API only", `set_native_meta`. Runbook: how an application sets up an SDK, the attribute tables, what the text setting sends. Changelog `Unreleased`: Added (spans, `trace_text`, `TEXT_ATTRIBUTES`, the log line), Fixed (the cost), Changed (`SessionStorePort` has a new method: a caller's own store must add it). The release is a minor version, v0.20.0; the tag needs the owner's word, so no task makes it.
+- [ ] **Step 5: Update the documents.** Requirements: one new observability requirement. Architecture: the component, the rule "API only". Runbook: how an application sets up an SDK, the attribute tables, what the text setting sends. Changelog `Unreleased`: Added (spans, `trace_text`, `TEXT_ATTRIBUTES`, the log line). The release is a minor version, v0.20.0; the tag needs the owner's word, so no task makes it.
 - [ ] **Step 6: Run** `./scripts/check.sh` — expected: "All checks passed".
 - [ ] **Step 7: Commit** `feat: one log line for each turn, and the telemetry documents`
