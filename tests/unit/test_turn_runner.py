@@ -3393,3 +3393,36 @@ async def test_a_lost_native_session_costs_its_whole_total(tmp_path: Path) -> No
     second = await session.run("p2")
 
     assert second.cost_usd == pytest.approx(0.030)
+
+
+# --- Session.run ends the turn before it raises ---
+
+
+async def test_run_has_finalized_a_failed_turn_when_it_raises(tmp_path: Path) -> None:
+    profile = _profile()
+    tw = Tradewind(_config(tmp_path, profile))
+    tw._backends["default"] = _ScriptedRunsBackend(
+        profile,
+        NativeStoreConfig(),
+        [
+            [TurnStarted(turn_id="t"), TurnFailed(turn_id="t", error="boom")],
+            [TurnStarted(turn_id="t"), _completed()],
+        ],
+    )
+    real_finalize = tw._store.finalize_turn
+
+    def slow_finalize(*args: Any, **kwargs: Any) -> None:
+        import time
+
+        time.sleep(0.05)  # the finalize is not done when a late close would start it
+        real_finalize(*args, **kwargs)
+
+    tw._store.finalize_turn = slow_finalize  # type: ignore[method-assign]
+    session = await tw.create(_VALID_ID, SessionOptions())
+
+    with pytest.raises(TurnExecutionFailed):
+        await session.run("p1")
+
+    # No await between the raise and this read: the turn is already closed.
+    assert _turn_statuses(tw._store, _VALID_ID) == ["failed"]
+    assert (await session.run("p2")).status == "completed"

@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- `Session.run()` ends the turn before it raises `TurnExecutionFailed`. Before, the turn was
+  finalized later, so a caller that ran a new turn at once could get `TurnInProgress`.
 - The usage and the computed cost of a Codex turn are those of the turn. Before, the adapter used
   `token_usage.total`, which is the total of the thread, so each later turn of a session counted
   all earlier turns again. Costs already saved are not corrected.
