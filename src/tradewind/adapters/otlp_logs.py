@@ -16,7 +16,7 @@ def send_log_lines(resource: Resource) -> Callable[[], None]:
     """Send the lines that reach the root logger. Returns what stops it."""
     provider = LoggerProvider(resource, shutdown_on_exit=False)
     provider.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter()))
-    handler = LoggingHandler(logger_provider=provider)
+    handler = _Handler(logger_provider=provider)
     handler.addFilter(_is_not_of_the_telemetry)
     logging.getLogger().addHandler(handler)
 
@@ -27,8 +27,19 @@ def send_log_lines(resource: Resource) -> Callable[[], None]:
     return stop
 
 
+class _Handler(LoggingHandler):
+    """The standard handler, but an error in it does not reach the code that logs."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            super().emit(record)
+        except Exception:
+            self.handleError(record)
+
+
 def _is_not_of_the_telemetry(record: logging.LogRecord) -> bool:
     """Else the lines of one export, also those of the HTTP library, are the next export. The SDK
-    marks the context of an export, but the handler does not look at the mark."""
+    marks the context of an export, but the handler does not look at the mark. A line that the
+    application logs inside `suppress_instrumentation()` has the same mark, so it does not go out."""
     library = record.name.partition(".")[0]
     return is_instrumentation_enabled() and library not in ("opentelemetry", "langfuse")

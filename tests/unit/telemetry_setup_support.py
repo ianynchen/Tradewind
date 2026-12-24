@@ -134,6 +134,10 @@ class Ended:
     at: float  # the time at which the process ended
 
 
+def warnings_of(ended: Ended) -> list[str]:
+    return [line for line in ended.err.splitlines() if " WARNING " in line or " ERROR " in line]
+
+
 def run_program(code: str, env: dict[str, str], *, without: Sequence[str] = ()) -> Ended:
     """Run `code` in a new process with no other telemetry variable than those of `env`, and as if
     the packages `without` were not installed."""
