@@ -19,6 +19,7 @@ dependencies = [
     "yoyo-migrations==9.0.0",
     "jsonschema>=4.26,<5",
     "certifi>=2024.2.2",
+    "opentelemetry-api>=1.44,<2",
 ]
 
 [dependency-groups]
@@ -30,6 +31,7 @@ dev = [
     "import-linter",
     "langchain-groq>=1.1.3",
     "pre-commit",
+    "opentelemetry-sdk>=1.44,<2",
 ]
 
 [tool.hatch.version]
@@ -364,3 +366,14 @@ name = "domain is pure"
 type = "forbidden"
 source_modules = ["tradewind.domain"]
 forbidden_modules = ["sqlite3", "yoyo", "langchain_anthropic", "claude_agent_sdk", "openai_codex", "cursor_sdk"]
+
+[[tool.importlinter.contracts]]
+# OpenTelemetry is the API only, and in one module: the library never sets up
+# an SDK or an exporter (that is the application's work). import-linter sees an
+# external package only by its root, so `opentelemetry.sdk` cannot be named
+# here; tests/architecture/test_no_otel_sdk.py covers it.
+name = "OpenTelemetry only in application.telemetry"
+type = "forbidden"
+source_modules = ["tradewind"]
+forbidden_modules = ["opentelemetry"]
+ignore_imports = ["tradewind.application.telemetry -> opentelemetry"]

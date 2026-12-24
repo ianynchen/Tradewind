@@ -43,7 +43,7 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Callable
-from contextlib import AsyncExitStack
+from contextlib import AbstractContextManager, AsyncExitStack, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
@@ -59,6 +59,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import create_mcp_http_client
 from mcp_types import TextContent
 
+from tradewind.application.telemetry import ToolSpan, TurnTrace
 from tradewind.domain.errors import ConfigError
 from tradewind.domain.models import McpServerDef, PermissionBroker, Tool, normalize_decision
 from tradewind.toolproxy import protocol
@@ -157,8 +158,10 @@ class ToolHost:
         socket_dir: Path | None = None,
         broker: PermissionBroker | None = None,
         result_schema: dict[str, object] | None = None,
+        trace: TurnTrace | None = None,
     ) -> None:
-        """`result_schema`, when set, serves `RESULT_TOOL_NAME` with that
+        """`trace`, when set, gets a span for each call of a tool of this host
+        (`TurnTrace.tool`); None makes no span. `result_schema`, when set, serves `RESULT_TOOL_NAME` with that
         schema verbatim as its input schema (05 §6). Raises `ConfigError`
         if `result_schema` is not a valid JSON Schema for the draft it
         declares (default Draft 2020-12), or if a caller tool is named
@@ -187,6 +190,7 @@ class ToolHost:
         # how the engine's own approval machinery decided. `turn_runner.py`
         # wires this in only for backends that need it (currently: codex).
         self._broker = broker
+        self._trace = trace
         self._sessions: dict[str, ClientSession] = {}
         self._mcp_schemas: dict[str, dict[str, object]] = {}
         self._mcp_targets: dict[str, tuple[str, str]] = {}
@@ -588,6 +592,15 @@ class ToolHost:
         )
         return local + list(self._mcp_schemas.values()) + result
 
+    def serves(self, name: str) -> bool:
+        """Whether `name` is a tool of this host: a caller tool, an MCP tool or
+        the result tool. Not an engine's own tool."""
+        return (
+            name in self._tools
+            or name in self._mcp_targets
+            or (name == RESULT_TOOL_NAME and self._result_validator is not None)
+        )
+
     async def call(self, name: str, arguments: dict[str, object]) -> ToolOutcome:
         return await self._call(name, arguments, shield_dispatch=False)
 
@@ -601,6 +614,8 @@ class ToolHost:
         the tool."""
         if name == RESULT_TOOL_NAME and self._result_validator is not None:
             # Structural pass-through (05 §2.3): never asks the broker.
+            if self._trace is not None:
+                self._trace.counted(name, arguments)
             return self._submit_result(self._result_validator, arguments)
         if name not in self._tools and name not in self._mcp_targets:
             return ToolOutcome(content=f"unknown tool: {name!r}", is_error=True)
@@ -608,6 +623,8 @@ class ToolHost:
             decision = await self._broker.decide(name, arguments)
             verdict, reason, _terminate = normalize_decision(decision)
             if verdict == "deny":
+                if self._trace is not None:
+                    self._trace.denied(name, arguments, reason or "permission denied")
                 # FR-4.4: the reason reaches the model as the error result.
                 # `terminate` is NOT deliverable on this socket path (no
                 # handle to interrupt from here) -- a recorded Phase-3
@@ -618,13 +635,22 @@ class ToolHost:
             if shield_dispatch:
                 self._shielded_calls[scope] = name
             try:
-                if name in self._tools:
-                    outcome = await self._call_local(self._tools[name], arguments)
-                else:
-                    outcome = await self._call_mcp(name, arguments)
+                with self._tool_span(name, arguments) as tool_span:
+                    if name in self._tools:
+                        outcome = await self._call_local(self._tools[name], arguments)
+                    else:
+                        outcome = await self._call_mcp(name, arguments)
+                    tool_span.result(outcome.content, outcome.is_error)
             finally:
                 self._shielded_calls.pop(scope, None)
         return outcome
+
+    def _tool_span(
+        self, name: str, arguments: dict[str, object]
+    ) -> AbstractContextManager[ToolSpan]:
+        if self._trace is None:
+            return nullcontext(ToolSpan())
+        return self._trace.tool(name, arguments)
 
     def _submit_result(
         self,

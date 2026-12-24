@@ -176,7 +176,8 @@ def test_log_report_warns(caplog):
 
 # --- the caller guard (05 §3.4: engines share the caller's process group) ---
 
-_ENGINE, _CHILD, _GRANDCHILD, _SIBLING, _SHIM = 90001, 90002, 90003, 90004, 90005
+# Above the largest PID of macOS and Linux: never the PID of this process or its parent.
+_ENGINE, _CHILD, _GRANDCHILD, _SIBLING, _SHIM = range(10_000_001, 10_000_006)
 
 
 def _caller_ps() -> str:
@@ -301,7 +302,7 @@ async def test_a_pending_stop_starts_no_grace_once_the_watch_is_finished(monkeyp
 
 
 def test_a_restarted_engine_keeps_the_first_engines_tree(monkeypatch):
-    second = 90006
+    second = 10_000_006
 
     def listing():
         me, group = os.getpid(), os.getpgrp()

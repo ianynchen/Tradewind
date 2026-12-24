@@ -65,6 +65,10 @@ readable partial transcript with the turn stuck `in_progress` — the Resume
 Planner sweeps those to `failed` on next contact. Deltas never reach the store
 (I-3).
 
+**Telemetry is not stored.** The turn span and the log line of a turn (FR-13) read the same
+end values as the finalize write (status, usage, cost) but add nothing to the schema; the store
+does not know about them.
+
 **Child sessions** (I-1): stored as their own rows with `parent_session_id`,
 `spawn_kind`, `spawned_by_message_id`; the store rejects a message whose
 `session_id` differs from its turn's session.

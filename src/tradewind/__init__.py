@@ -30,6 +30,7 @@ from tradewind.application.config import (
     TurnDefaults,
 )
 from tradewind.application.ports import Backend, SessionStorePort
+from tradewind.application.telemetry import TEXT_ATTRIBUTES
 from tradewind.application.workspace_scan import (
     CustomizationPattern,
     CustomizationScan,
@@ -71,6 +72,7 @@ _client._set_backend_factories(
 )
 
 __all__ = [
+    "TEXT_ATTRIBUTES",
     "BuiltinTools",
     "CustomizationDecision",
     "CustomizationPattern",

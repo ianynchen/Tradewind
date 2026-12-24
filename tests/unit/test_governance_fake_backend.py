@@ -522,7 +522,8 @@ async def test_builtin_tools_need_an_absolute_cwd(tmp_path: Path) -> None:
 
 # --- process report (05 §3.4) -----------------------------------------------
 
-_ENGINE, _CHILD, _GRANDCHILD, _SIBLING, _SHIM = 90001, 90002, 90003, 90004, 90005
+# Above the largest PID of macOS and Linux: never the PID of this process or its parent.
+_ENGINE, _CHILD, _GRANDCHILD, _SIBLING, _SHIM = range(10_000_001, 10_000_006)
 _ENGINE_TREE = {_ENGINE, _CHILD, _GRANDCHILD, _SHIM}
 
 

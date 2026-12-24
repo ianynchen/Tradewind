@@ -23,6 +23,7 @@ import contextlib
 import json
 import logging
 import os
+import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
@@ -45,6 +46,7 @@ from tradewind.application.process_report import (
 from tradewind.application.resume import ResumePlanner
 from tradewind.application.session_cost import COST_TOTAL_KEY, turn_cost
 from tradewind.application.supervisor import WorkSupervisor
+from tradewind.application.telemetry import TurnEnd, TurnTrace, tokens
 from tradewind.application.tool_host import RESULT_TOOL_NAME, SHIM_MODULE, ToolHost
 from tradewind.application.web_fetch import FETCH_TOOL_NAME, fetch_tool
 from tradewind.application.workspace_decision import apply_delete, check_backup_dir, resolve
@@ -59,6 +61,7 @@ from tradewind.domain.events import Event, ItemCompleted, TurnCompleted, TurnFai
 from tradewind.domain.models import (
     BuiltinTools,
     CustomizationDecision,
+    EndReason,
     HistoryScope,
     ModelSpec,
     NormalizedMessage,
@@ -80,6 +83,28 @@ from tradewind.domain.policy import Rule, TurnVars, floor_tradewind
 from tradewind.domain.supervision import Limits
 
 _logger = logging.getLogger(__name__)
+
+
+def _turn_ended_extra(
+    end: TurnEnd, session_id: str, turn_id: str, backend: str, model: ModelSpec, started: float
+) -> dict[str, object]:
+    """The fields of the log line of a turn: ids, outcome, time, tokens and cost
+    (None when not reported). Never text."""
+    counted = tokens(end.usage) if end.usage else None
+    return {
+        "session_id": session_id,
+        "turn_id": turn_id,
+        "backend": backend,
+        "model": model.model,
+        "status": end.status,
+        "end_reason": end.reason,
+        "duration_s": time.monotonic() - started,
+        "tokens_input": counted.input if counted else None,
+        "tokens_output": counted.output if counted else None,
+        "tokens_cache_read": counted.cache_read if counted else None,
+        "tokens_cache_write": counted.cache_write if counted else None,
+        "cost_usd": end.cost_usd,
+    }
 
 
 class _CompactHistory(Protocol):
@@ -672,7 +697,8 @@ class TurnRunner:
             await watch.interrupting(_INTERRUPT_GRACE_S)
         await backend.interrupt(session_id)
 
-    def _tap(self, event: Event, turn_id: str) -> None:
+    def _tap(self, event: Event, turn_id: str, turn_trace: TurnTrace) -> None:
+        turn_trace.observe(event)
         on_event = self._config.on_event
         if on_event is None:
             return
@@ -757,10 +783,22 @@ class TurnRunner:
             # A manual compaction (or an in-process turn the store hasn't
             # rejected yet) holds the session (FR-5.8 B3 / I-5).
             raise TurnInProgress(f"session {session_id!r} is busy (turn or compaction in flight)")
+        effective_system_prompt = _effective_system_prompt(session_row, overrides)
         await anyio.to_thread.run_sync(self._store.begin_turn, session_id, turn_id, None)
         self._busy.add(session_id)
+        started = time.monotonic()
+        turn_trace = TurnTrace(
+            session_id=session_id,
+            turn_id=turn_id,
+            backend=backend.name,
+            model=model_spec,
+            trace_text=self._config.trace_text,
+        )
+        # At the start, so a turn that fails early has its input too.
+        turn_trace.input(effective_system_prompt, prompt)
 
         terminal_status: TurnStatus | None = None
+        end_reason: EndReason | None = None
         final_text: str | None = None
         structured_output: dict[str, object] | None = None
         supervisor_task: asyncio.Task[None] | None = None
@@ -793,7 +831,7 @@ class TurnRunner:
                     await anyio.to_thread.run_sync(
                         self._store.append_message, session_id, turn_id, gate_event.message
                     )
-                self._tap(gate_event, turn_id)
+                self._tap(gate_event, turn_id, turn_trace)
             return drained
 
         timed_out = [False]
@@ -909,7 +947,6 @@ class TurnRunner:
                 if finished:
                     last_turn_usage = finished[-1].usage
                     last_turn_id = finished[-1].turn_id
-            effective_system_prompt = _effective_system_prompt(session_row, overrides)
             if (
                 session_row.native_session_id is not None
                 and backend.capabilities().supports_transcript_read
@@ -975,7 +1012,9 @@ class TurnRunner:
                 socket_dir=self._config.tool_host.socket_dir,
                 broker=tool_host_broker,
                 result_schema=output_schema if uses_result_tool else None,
+                trace=turn_trace,
             ) as tool_host:
+                turn_trace.caller_tools = tool_host.serves
                 # The prompt is this turn's own input, not something a
                 # backend "completes" as an `ItemCompleted` event, so
                 # nothing else mirrors it -- the runner writes it directly,
@@ -1213,7 +1252,7 @@ class TurnRunner:
                                 # notice still reaches the stream, once,
                                 # before the terminal.
                                 notice, pending_notice = pending_notice, None
-                                self._tap(notice, turn_id)
+                                self._tap(notice, turn_id, turn_trace)
                                 yield notice
                             if isinstance(event, ItemCompleted):
                                 await anyio.to_thread.run_sync(
@@ -1221,6 +1260,7 @@ class TurnRunner:
                                 )
                             if isinstance(event, TurnCompleted):
                                 terminal_status = event.result.status
+                                end_reason = event.result.end_reason
                                 final_text = event.result.final_text
                                 structured_output = event.result.structured_output
                                 usage = cast("dict[str, object]", event.result.usage)
@@ -1246,13 +1286,13 @@ class TurnRunner:
                                     # then kills).
                                     held_terminal = event
                                     continue
-                            self._tap(event, turn_id)
+                            self._tap(event, turn_id, turn_trace)
                             yield event
                             if isinstance(event, TurnStarted) and pending_notice is not None:
                                 # Stored when it was made (above); tapped
                                 # here, in stream order.
                                 notice, pending_notice = pending_notice, None
-                                self._tap(notice, turn_id)
+                                self._tap(notice, turn_id, turn_trace)
                                 yield notice
 
                     await stop_supervisor()
@@ -1273,7 +1313,7 @@ class TurnRunner:
                         for gate_event in await drain_gate_events():
                             yield gate_event
                     if held_terminal is not None:
-                        self._tap(held_terminal, turn_id)
+                        self._tap(held_terminal, turn_id, turn_trace)
                         yield held_terminal
 
                 if terminal_status is None:
@@ -1285,7 +1325,7 @@ class TurnRunner:
                         # 06 §3: no `TurnStarted` came (a stop during the
                         # delete, or a backend that ended without one).
                         notice, pending_notice = pending_notice, None
-                        self._tap(notice, turn_id)
+                        self._tap(notice, turn_id, turn_trace)
                         yield notice
                     # The backend's iterator ended with neither TurnCompleted
                     # nor TurnFailed -- per `Backend.run`'s contract, this
@@ -1310,7 +1350,7 @@ class TurnRunner:
                         if interrupted
                         else TurnFailed(turn_id=turn_id, error=cast(str, error))
                     )
-                    self._tap(synthesized, turn_id)
+                    self._tap(synthesized, turn_id, turn_trace)
                     yield synthesized
 
                 # Native-id rehome (task-11 brief; scoped per-session, fix
@@ -1441,6 +1481,28 @@ class TurnRunner:
                 interrupted = timed_out[0] or session_id in self._interrupt_requested
                 terminal_status = "interrupted" if interrupted else "failed"
                 error = None if interrupted else "turn ended without emitting a terminal event"
+            if end_reason is None and terminal_status == "interrupted":
+                end_reason = "timeout" if timed_out[0] else "interrupted"
+            turn_end = TurnEnd(
+                terminal_status,
+                end_reason,
+                usage or {},
+                cost_usd,
+                error,
+                final_text,
+                structured_output,
+            )
+            turn_trace.end(turn_end)
+            try:
+                _logger.info(
+                    "turn ended: %s",
+                    terminal_status,
+                    extra=_turn_ended_extra(
+                        turn_end, session_id, turn_id, backend.name, model_spec, started
+                    ),
+                )
+            except Exception:
+                _logger.exception("turn end log failed", extra={"turn_id": turn_id})
             # Shielded: this write must land even if the surrounding task is
             # itself being cancelled (e.g. the caller's own task group is
             # tearing down while this `finally` runs) -- an unfinalized turn
