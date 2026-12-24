@@ -34,7 +34,7 @@
 
 ### Task 1: The cost of one turn
 
-**Its own PR, merged first** (owner, 2026-12-24): branch `fix/turn-cost` from main, with its own `CHANGELOG.md`, `docs/REQUIREMENTS.md` (FR-10.5) and `docs/ARCHITECTURE.md` lines. Tasks 2 to 5 start from main after that merge.
+**Its own PR, merged first** (owner, 2026-12-24): branch `fix/turn-cost` from main, with its own `CHANGELOG.md`, `docs/REQUIREMENTS.md` (FR-10.5) and `docs/ARCHITECTURE.md` lines. Tasks 2 to 5 are a second PR from main; main is merged into it after the cost PR is merged.
 
 Checked on 2026-12-23 with CLI and SDK of the lock file: Claude's `total_cost_usd` is the running total of the native session, also in a new process and with other sessions between the turns. Three turns that cost 0.01004, 0.00052 and 0.00051 gave 0.01004, 0.01056 and 0.01107. Tradewind stores each total as the cost of a turn, so `Tradewind.usage()` counts money twice.
 
