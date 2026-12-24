@@ -36,5 +36,5 @@ Cost, cache tokens, the provider and the LangFuse names go through `invocation.a
 - With no metrics set up, OTEL's proxy provider keeps the meter of each handler for ever: 100 handlers,
   100 meters. Pass `NoOpMeterProvider()` and `NoOpLoggerProvider()`, or keep one handler.
 - `input_messages` gives a structure, so the trial kept the turn's text in `langfuse.observation.*`.
-  All three versions pass `_attach_to_context=False`, an argument whose name marks it as private.
+- All three versions pass `_attach_to_context=False`, an argument whose name marks it as private.
 - It needs `opentelemetry-api>=1.46`; we allow 1.44. Try again when `tool()` accepts a start time and an end time.

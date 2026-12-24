@@ -635,15 +635,20 @@ on a guess.
 
 Each turn makes one OpenTelemetry span, and each tool call a span under it. With no SDK they do
 nothing. An application that wants them sent calls `setup_telemetry` once. It reads the standard
-variables (`OTEL_EXPORTER_OTLP_*`, `LANGFUSE_*`); an address with no variable gets nothing.
+variables (`OTEL_EXPORTER_OTLP_ENDPOINT`, `LANGFUSE_BASE_URL` and the keys); an address with no variable
+gets nothing.
 
 ```python
 from tradewind import setup_telemetry
 
-telemetry = setup_telemetry(service_name="my-app")  # needs: pip install "tradewind[telemetry]"
-# ... TradewindConfig(..., trace_text=telemetry.text), then run the turns ...
-telemetry.close()
+telemetry = setup_telemetry(service_name="my-app")
+try:
+    ...  # TradewindConfig(..., trace_text=telemetry.text), then run the turns
+finally:
+    telemetry.close()  # without it the spans and lines that wait are lost
 ```
+
+It needs the extra: `uv add "tradewind[telemetry] @ git+https://github.com/ianynchen/Tradewind.git"`, or the same with `pip install`.
 
 Text goes to an address only if you turn it on for that address. The variables, where to find them
 in Grafana Cloud and LangFuse, and the limits are in [docs/RUNBOOK.md](docs/RUNBOOK.md) "Telemetry".

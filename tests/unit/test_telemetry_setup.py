@@ -480,12 +480,12 @@ def test_the_runbook_example_sends_to_both_addresses(otlp: Address, langfuse: Ad
     shell = _runbook_block("sh", "OTEL_EXPORTER_OTLP_ENDPOINT")
     env = dict(re.findall(r'^export (\w+)="(.*)"$', shell, re.MULTILINE)) | local
     program = _runbook_block("python", "setup_telemetry(")
-    turns = "# ... run the turns ..."
+    turns = "    # ... run the turns ..."
     assert turns in program
     program = program.replace(
         turns,
-        'logging.getLogger("app").warning("a line of the app")\n'
-        'trace.get_tracer("app").start_span("work", attributes={"gen_ai.request.model": "m"}).end()',
+        '    logging.getLogger("app").warning("a line of the app")\n'
+        '    trace.get_tracer("app").start_span("work", attributes={"gen_ai.request.model": "m"}).end()',
     )
 
     ended = run_program(program, env, logging_set=False)
@@ -503,3 +503,37 @@ def test_the_runbook_example_sends_to_both_addresses(otlp: Address, langfuse: Ad
         f"INFO:tradewind.adapters.telemetry_setup:{start}",
         "WARNING:app:a line of the app",
     ]
+
+
+# --- environment, release and sampling, as the runbook says ---
+
+_ONE_SPAN = """
+telemetry = setup_telemetry(service_name="app")
+trace.get_tracer("app").start_span("work", attributes={"gen_ai.request.model": "m"}).end()
+telemetry.close()
+"""
+
+
+def test_the_environment_and_the_release_come_from_the_resource_attributes(
+    otlp: Address, langfuse: Address
+) -> None:
+    env = otlp_env(otlp.url) | langfuse_env(langfuse.url)
+    ignored = {"LANGFUSE_TRACING_ENVIRONMENT": "ignored", "LANGFUSE_RELEASE": "ignored"}
+    run_program(_ONE_SPAN, env | ignored)
+    assert "langfuse.environment" not in langfuse.text()
+    assert "ignored" not in langfuse.text()
+
+    resource = "langfuse.environment=production,langfuse.release=1.2"
+    run_program(_ONE_SPAN, env | {"OTEL_RESOURCE_ATTRIBUTES": resource})
+    assert "production" in langfuse.text()
+    assert "production" in otlp.text()
+
+
+def test_the_sampler_of_the_environment_applies_to_both_addresses(
+    otlp: Address, langfuse: Address
+) -> None:
+    env = otlp_env(otlp.url) | langfuse_env(langfuse.url)
+    env |= {"LANGFUSE_SAMPLE_RATE": "1", "OTEL_TRACES_SAMPLER": "parentbased_traceidratio"}
+    run_program(_ONE_SPAN, env | {"OTEL_TRACES_SAMPLER_ARG": "0"})
+    assert otlp.spans() == {}
+    assert langfuse.spans() == {}

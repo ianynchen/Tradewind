@@ -319,12 +319,19 @@ that has no `langfuse.session.id`, so an application that groups by something el
 
 ### Set up (`setup_telemetry`)
 
-Install the extra: `pip install "tradewind[telemetry]"`. Without it, `setup_telemetry` raises a
-`ConfigError` that names the extra. The base install has only `opentelemetry-api`.
+Install the extra (there is no PyPI release yet): `pip install "tradewind[telemetry] @ git+https://github.com/ianynchen/Tradewind.git"`. Without it,
+`setup_telemetry` raises a `ConfigError` that names the extra, but only when an address is set. The
+base install has only `opentelemetry-api`.
 
 The settings are the standard variables of OpenTelemetry and LangFuse. Set the ones for each address
 you use, before the program starts. An address with no variable gets nothing. With no address at all,
 `setup_telemetry` loads no SDK, starts no thread and gives an object that does nothing.
+
+- `OTEL_EXPORTER_OTLP_ENDPOINT` is required for the OTLP address. `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`
+  or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` alone switches nothing on.
+- `LANGFUSE_BASE_URL` is required for LangFuse: LangFuse's own default (the EU cloud) does not apply, and
+  `LANGFUSE_HOST` is not read. With one or two of `LANGFUSE_BASE_URL`, `LANGFUSE_PUBLIC_KEY` and
+  `LANGFUSE_SECRET_KEY` set, you get one warning that names the missing ones, and LangFuse gets nothing.
 
 | Variable | Value | Where to find it |
 |---|---|---|
@@ -334,7 +341,7 @@ you use, before the program starts. An address with no variable gets nothing. Wi
 | `OTEL_LOGS_EXPORTER` | `otlp` | Optional. Sends the log lines to the same address |
 | `LANGFUSE_BASE_URL` | `https://cloud.langfuse.com` (EU), `https://us.cloud.langfuse.com` (US), `https://jp.cloud.langfuse.com` (Japan), `https://hipaa.cloud.langfuse.com` (HIPAA), or your own server | The region of your LangFuse project |
 | `LANGFUSE_PUBLIC_KEY` | The **project ID**, for example `cm0example0project0id` | In the address of the project page: `https://cloud.langfuse.com/project/<project ID>`. LangFuse now gives a secret key only, so the project ID takes the place of the public key |
-| `LANGFUSE_SECRET_KEY` | A secret key, `sk-lf-...` | Project settings, **API keys**, create a key. The permission **Application** is enough. The permission cannot be changed later ([LangFuse RBAC](https://langfuse.com/docs/administration/rbac.md)) |
+| `LANGFUSE_SECRET_KEY` | A secret key, `sk-lf-...` | **Project Settings**, **API Keys**, create a key. The permission **Application** is enough. The permission cannot be changed later ([LangFuse RBAC](https://langfuse.com/docs/administration/rbac.md)) |
 
 ```sh
 export OTEL_EXPORTER_OTLP_PROTOCOL="http/protobuf"
@@ -353,10 +360,15 @@ from tradewind import setup_telemetry
 
 logging.basicConfig(level=logging.INFO)  # first: the setup adds its handler to the root logger
 telemetry = setup_telemetry(service_name="my-app", otel_text=False, langfuse_text=False)
-# config = TradewindConfig(..., trace_text=telemetry.text)
-# ... run the turns ...
-telemetry.close(seconds=2)  # at the end
+try:
+    # config = TradewindConfig(..., trace_text=telemetry.text)
+    # ... run the turns ...
+finally:
+    telemetry.close(seconds=2)
 ```
+
+Use `try ... finally`: without `close`, the spans and lines that wait are lost, also when a server fails
+at its start. `close` blocks its thread: call it last, after the turns have ended.
 
 (The test `test_the_runbook_example_sends_to_both_addresses` runs both blocks, with two local
 servers in place of the two addresses.)
@@ -366,7 +378,7 @@ What each address gets:
 | Address | Spans | Headers and keys |
 |---|---|---|
 | OTLP (Grafana Cloud or another) | Every span of the process, also those of the application and of its libraries. Not the spans of the `mcp` library: each tool call has a span of ours already. With `OTEL_LOGS_EXPORTER=otlp` also the log lines | Only `OTEL_EXPORTER_OTLP_*` |
-| LangFuse | The spans that LangFuse's library takes by default: those with a `gen_ai.*` attribute. Not the spans of `mcp` | Only the LangFuse sign-in. The OTLP headers never go to LangFuse |
+| LangFuse | The spans that LangFuse's library takes by default: those with a `gen_ai.*` attribute, those of LangFuse's own tracer, and those of known LLM libraries (for example `openinference`, `litellm`, `opentelemetry.instrumentation.openai`). Not the spans of `mcp` | Only the LangFuse sign-in. The OTLP headers never go to LangFuse |
 
 Also:
 
@@ -375,17 +387,26 @@ Also:
   in the baggage. The baggage does not leave the process: only W3C Trace Context is sent in outgoing
   calls.
 - **Text.** `otel_text` and `langfuse_text` (default off) let the text go to that address. With a switch
-  off, the address gets no text: see "Text and `trace_text`". `telemetry.text` is true when an address
+  off, the address gets no text of Tradewind and no exception text: see "Text and `trace_text`" for
+  what goes and what stays. `telemetry.text` is true when an address
   wants text: pass it as `TradewindConfig.trace_text`. With `OTEL_LOGS_EXPORTER=otlp` the text goes to
   the OTLP address in the log lines, also with `otel_text=False`: all lines go out, each with its
   message and, for an exception, its stack trace.
 - **Log lines.** Set up `logging` before `setup_telemetry`. A later `logging.basicConfig` does
   nothing, and a later `logging.config.dictConfig` with a `root` entry removes the handler and so
-  stops the export of the lines. The lines of OpenTelemetry and LangFuse themselves are not sent.
-- **LangFuse and cost.** LangFuse's server ignores the model, the tokens and the cost of a span named
-  `invoke_agent`. The setup deletes `gen_ai.operation.name` from a generation, in the copy for
+  stops the export of the lines. The lines of OpenTelemetry and LangFuse themselves are not sent. Only
+  the lines that reach the root logger go out. Uvicorn's own log config keeps its lines, also the stack
+  trace of an unhandled error, away from it: call `logging.basicConfig` and start uvicorn with
+  `log_config=None`.
+- **LangFuse and cost.** LangFuse's server ignores the model, the tokens and the cost of a span with the
+  operation `invoke_agent`. The setup deletes `gen_ai.operation.name` from a generation, in the copy for
   LangFuse only. An application that sends the spans to LangFuse with its own setup sees "no cost"
   and must do the same.
+- **Environment, release and sampling.** `LANGFUSE_TRACING_ENVIRONMENT`, `LANGFUSE_RELEASE` and
+  `LANGFUSE_SAMPLE_RATE` have no effect on the spans: the library applies them only to a provider that
+  it makes itself. Use `OTEL_RESOURCE_ATTRIBUTES="langfuse.environment=production,langfuse.release=1.2"`.
+  For a sample rate use `OTEL_TRACES_SAMPLER=parentbased_traceidratio` with `OTEL_TRACES_SAMPLER_ARG`
+  (for example `0.1`); it applies to both addresses.
 - **LangFuse with `langfuse_text=False`.** `LANGFUSE_TIMEOUT`, `LANGFUSE_OTEL_COMPRESSION`,
   `LANGFUSE_OTEL_TRACES_EXPORT_PATH` and `LANGFUSE_OTEL_MAX_BATCH_SIZE_BYTES` have no effect on the
   spans, and the upload of media is off.
@@ -396,10 +417,13 @@ Also:
   that refuses or never answers. What is not sent by then is lost, and the process then ends.
   `force_flush` on the global provider does not send the spans that wait for the OTLP address: use
   `close`.
-- **Errors.** No extra, or a tracer provider that is already set: `ConfigError`. Any other error is one
+- **Errors.** `ConfigError` for a tracer provider that is already set, and for no extra when an address
+  is set (with no address nothing is loaded, so the extra is not needed). Any other error is one
   warning with the type of the error, and the program runs without telemetry. A LangFuse address
-  with a key missing is one warning, and LangFuse gets nothing. When the setup works, it writes one INFO line (logger `tradewind.adapters.telemetry_setup`) that says
-  what is on, for example `telemetry: on: traces to OTLP, log lines to OTLP, traces to LangFuse`.
+  with a key missing is one warning, and LangFuse gets nothing. When the setup works, it writes one INFO line that says what is on, for
+  example `telemetry: on: traces to OTLP, log lines to OTLP, traces to LangFuse`. The logger is
+  `tradewind.adapters.telemetry_setup`: the line shows only if the application shows INFO, and with the
+  log lines on it goes to the OTLP address too.
 - **What the SDK writes.** For a failed batch the SDK writes several log lines, not one. A header in
   `OTEL_EXPORTER_OTLP_HEADERS` with a wrong format is written by the SDK to the local log, so it can
   hold a key. Keep that log private until the header is right.
@@ -450,7 +474,9 @@ put only in the attributes of `tradewind.TEXT_ATTRIBUTES`:
 
 `setup_telemetry` takes the text off for an address whose switch is off. It sends a copy of each span
 with no `TEXT_ATTRIBUTES`, no `error.message`, no status description, no event except the type of an
-exception, and no attribute of a link. The same holds for LangFuse.
+exception, and no attribute of a link. The same holds for LangFuse. An attribute that the
+application or another library sets and that holds text, for example `db.query.text`, stays: this
+removes only the names above, and the texts of exceptions.
 
 An application that sets up its own exporters (no `setup_telemetry`) does this itself, for an
 exporter that must not get text. Ended spans are shared by all exporters: change a copy, never the
