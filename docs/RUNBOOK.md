@@ -511,8 +511,8 @@ What to know when you read them:
   server such as Grafana Cloud can make a label. A graph over a restart must sum over it. For the same
   reason the first failure after a start can be missing from `increase(...)`: its series starts with the
   value 1, and Prometheus sees no step from 0.
-- **When the address is down, the counts are not lost:** they go out in full when it is back. The example
-  traces of that time are lost.
+- **When the address is down, the counts are not lost:** they go out in full when it is back, if the
+  process still runs. The example traces of that time are lost.
 - **The SDK's own metrics are off.** `OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED=true` switches on the metrics
   that the SDK makes about its queues and exporters (`otel.sdk.*`).
 
