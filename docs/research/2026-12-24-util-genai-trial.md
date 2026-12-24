@@ -12,17 +12,19 @@ The helper cannot make one. `GenAIInvocation.__init__` calls `start_span` with n
 The spans were 28 to 41 microseconds long.
 
 Three versions, with `tests/unit/test_telemetry.py` (82 tests) changed only in span names, text
-attribute names and the name of the patched `get_tracer`:
+attribute names and the patch of `get_tracer`, which also covers the helper's own module:
 
 | Version | Tests | Lines (now 504) |
 |---|---|---|
-| Public parts of the helper only | 75 passed, 7 failed | 491 |
+| Without the private field | 75 passed, 7 failed | 491 |
 | The same, and it writes the private `_end_time_ns` | 82 passed | 493 |
 | Helper, and the plain API for spans with no length | 82 passed | 513 |
 
 The 7 failures are all `start_time == end_time`: the denied call, the refused call, and the 5 Codex
-items. The second version needs a private field of a beta package, and `start_time`, which the API's
-span does not have. The third is longer and makes tool spans in two ways. The `tracer_provider`
+items. **The second version meets the plan's rule** (all tests pass, and it is shorter). We reject it on
+judgement: it saves 11 lines, and it needs a private field of a beta package, `start_time`, which the
+API's span does not have, and a newer OTEL API. The owner can overrule this.
+The third is longer and makes tool spans in two ways. The `tracer_provider`
 argument could take our own provider that sets the times, but that is more span code of ours.
 
 ## What worked
@@ -37,4 +39,5 @@ Cost, cache tokens, the provider and the LangFuse names go through `invocation.a
 - With no metrics set up, OTEL's proxy provider keeps the meter of each handler for ever: 100 handlers,
   100 meters. Pass `NoOpMeterProvider()` and `NoOpLoggerProvider()`, or keep one handler.
 - `input_messages` gives a structure, so the trial kept the turn's text in `langfuse.observation.*`.
+- All three versions pass `_attach_to_context=False`, an argument whose name marks it as private.
 - It needs `opentelemetry-api>=1.46`; we allow 1.44. Try again when `tool()` accepts a start time and an end time.
