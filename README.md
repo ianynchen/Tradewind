@@ -4,7 +4,7 @@ A Python library that drives four LLM agent backends — the Anthropic API (via
 `langchain-anthropic`), the Claude Agent SDK, the OpenAI Codex SDK, and the Cursor SDK — behind
 one port interface, with a durable, backend-neutral session store and honest, machine-readable
 capability reporting. Embedded as a library (no daemon, no config files of its own, no env
-reads); the caller supplies a single config object.
+reads, except `setup_telemetry` below); the caller supplies a single config object.
 
 - [docs/REQUIREMENTS.md](docs/REQUIREMENTS.md) — functional and non-functional requirements
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — components, session schema, key interactions
@@ -630,6 +630,23 @@ on a guess.
   `status="interrupted"`, `end_reason="timeout"` — on all four backends. The cap pauses while
   a broker question is open. The supervisor's model and work silence limits end a turn the same
   way (see Turn governance).
+
+## Telemetry
+
+Each turn makes one OpenTelemetry span, and each tool call a span under it. With no SDK they do
+nothing. An application that wants them sent calls `setup_telemetry` once. It reads the standard
+variables (`OTEL_EXPORTER_OTLP_*`, `LANGFUSE_*`); an address with no variable gets nothing.
+
+```python
+from tradewind import setup_telemetry
+
+telemetry = setup_telemetry(service_name="my-app")  # needs: pip install "tradewind[telemetry]"
+# ... TradewindConfig(..., trace_text=telemetry.text), then run the turns ...
+telemetry.close()
+```
+
+Text goes to an address only if you turn it on for that address. The variables, where to find them
+in Grafana Cloud and LangFuse, and the limits are in [docs/RUNBOOK.md](docs/RUNBOOK.md) "Telemetry".
 
 ## Testing your integration — no network
 

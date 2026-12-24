@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import re
+from pathlib import Path
 
 import pytest
 from telemetry_setup_support import (
@@ -438,3 +440,41 @@ setup_telemetry(service_name="app").close()
     )
     name = "tradewind.adapters.telemetry_setup"
     assert ended.err.splitlines() == ([f"{name} INFO telemetry: on: {what}"] if what else [])
+
+
+# --- the example of the RUNBOOK ---
+
+
+def _runbook_block(language: str, must_hold: str) -> str:
+    text = (Path(__file__).parents[2] / "docs" / "RUNBOOK.md").read_text()
+    block = next(
+        b for b in text.split("```")[1:] if b.startswith(language + "\n") and must_hold in b
+    )
+    return block.removeprefix(language + "\n")
+
+
+def test_the_runbook_example_sends_to_both_addresses(otlp: Address, langfuse: Address) -> None:
+    """The variables and the code of the runbook, with the two addresses on local servers."""
+    local = {"OTEL_EXPORTER_OTLP_ENDPOINT": otlp.url, "LANGFUSE_BASE_URL": langfuse.url}
+    shell = _runbook_block("sh", "OTEL_EXPORTER_OTLP_ENDPOINT")
+    env = dict(re.findall(r'^export (\w+)="(.*)"$', shell, re.MULTILINE)) | local
+    program = _runbook_block("python", "setup_telemetry(")
+    turns = "# ... run the turns ..."
+    assert turns in program
+    program = program.replace(
+        turns,
+        'logging.getLogger("app").warning("a line of the app")\n'
+        'trace.get_tracer("app").start_span("work", attributes={"gen_ai.request.model": "m"}).end()',
+    )
+
+    ended = run_program(program, env)
+
+    assert set(otlp.spans()) == {"work"}
+    assert set(langfuse.spans()) == {"work"}
+    assert [line.body.string_value for line in otlp.lines()] == ["a line of the app"]
+    for request in otlp.requests:
+        assert request.headers["authorization"] == "Basic MTIzNDU2OmdsY19leGFtcGxl"
+    keys = base64.b64encode(b"cm0example0project0id:sk-lf-example").decode()
+    for request in langfuse.requests:
+        assert request.headers["authorization"] == f"Basic {keys}"
+    assert warnings_of(ended) == ["app WARNING a line of the app"]
