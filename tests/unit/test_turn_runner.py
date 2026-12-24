@@ -3134,3 +3134,21 @@ async def test_an_error_in_the_log_line_does_not_change_the_turn(
     result = await session.run("hi")
 
     assert (result.status, result.final_text) == ("completed", "fine")
+
+
+async def test_a_turn_that_fails_early_still_logs_its_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken(_self: object) -> str:
+        raise RuntimeError("no engine")
+
+    monkeypatch.setattr(ScriptedBackend, "engine_version", broken)
+    session = await _turn_session(tmp_path, [completed()])
+    with (
+        caplog.at_level(logging.INFO, logger="tradewind.application.turn_runner"),
+        pytest.raises(RuntimeError),
+    ):
+        await session.run("hi")
+
+    [line] = _turn_lines(caplog)
+    assert (line.getMessage(), line.end_reason) == ("turn ended: failed", "error")

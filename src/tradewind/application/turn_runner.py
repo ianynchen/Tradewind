@@ -1467,7 +1467,8 @@ class TurnRunner:
             turn_trace.end(turn_end)
             try:
                 _logger.info(
-                    f"turn ended: {terminal_status}",
+                    "turn ended: %s",
+                    terminal_status,
                     extra=_turn_ended_extra(
                         turn_end, session_id, turn_id, backend.name, model_spec, started
                     ),

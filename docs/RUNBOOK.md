@@ -335,11 +335,12 @@ write; the `input` of `langfuse.observation.usage_details` does not include the 
 | `gen_ai.provider.name` | `anthropic` (claude), `openai` (codex), else the backend name |
 | `gen_ai.request.model`, `gen_ai.conversation.id` | model id; session id |
 | `tradewind.backend`, `tradewind.turn_id`, `tradewind.effort` | backend name; turn id; effort (when set) |
-| `tradewind.status` | `completed`, `failed` or `interrupted` |
+| `tradewind.status` | `completed`, `failed` or `interrupted` (a turn never ends `cancelled`: no backend tells a cancel from an interrupt) |
 | `tradewind.end_reason` | the end reason; `error` for a failed turn |
 | `gen_ai.usage.input_tokens`, `.output_tokens`, `.cache_read.input_tokens`, `.cache_creation.input_tokens` | when usage is reported |
 | `gen_ai.usage.cost`, `tradewind.cost_currency` | USD; when a cost is reported |
-| `langfuse.observation.type`, `.usage_details`, `.cost_details` | `generation`; JSON for Langfuse |
+| `langfuse.observation.type` | `generation` |
+| `langfuse.observation.usage_details`, `.cost_details` | JSON for Langfuse; only when usage / cost is reported |
 
 A failed turn has span status ERROR with no description.
 
@@ -353,8 +354,9 @@ A failed turn has span status ERROR with no description.
 | `tradewind.denied` | true for a call that policy denied (a zero-length span) |
 
 A caller's tool is current inside its handler, so a span that the handler makes is a child of the
-tool span. The tools of a Codex or Cursor engine (command, file change, web search) come as one
-finished item: their spans have zero length. A call that the engine refused before the handler
+tool span. The tools of a Codex engine (command, file change, web search) come as one
+finished item: their spans have zero length. Cursor gives the call and its result together, so
+its spans are near zero length. A call that the engine refused before the handler
 also has a zero-length span.
 
 ### Text and `trace_text`
@@ -364,20 +366,51 @@ put only in the attributes of `tradewind.TEXT_ATTRIBUTES`:
 `langfuse.observation.input` (system prompt and prompt of a turn; input of a tool),
 `langfuse.observation.output` (answer or structured output; result of a tool, or the reason of a denied call) and
 `tradewind.error` (error text of a failed turn). To send no text to one exporter while another
-gets it, wrap that exporter and remove those keys before export:
+gets it, wrap that exporter so that it gets a copy without those keys:
 
 ```python
+from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.sdk.trace.export import SpanExporter
+from opentelemetry.trace import Status
+
 from tradewind import TEXT_ATTRIBUTES
 
-class DropText(SpanExporter):  # opentelemetry.sdk.trace.export.SpanExporter
-    def __init__(self, inner): self._inner = inner
+
+def without_text(span):
+    """A copy of an ended span with no text: no `TEXT_ATTRIBUTES`, no events (an
+    exception event holds text), no status description (the status code stays)."""
+    return ReadableSpan(
+        name=span.name,
+        context=span.context,
+        parent=span.parent,
+        resource=span.resource,
+        attributes={k: v for k, v in span.attributes.items() if k not in TEXT_ATTRIBUTES},
+        events=(),
+        links=span.links,
+        kind=span.kind,
+        status=Status(span.status.status_code),
+        start_time=span.start_time,
+        end_time=span.end_time,
+        instrumentation_scope=span.instrumentation_scope,
+    )
+
+
+class DropText(SpanExporter):
+    def __init__(self, inner):
+        self._inner = inner
+
     def export(self, spans):
-        for span in spans:
-            for key in TEXT_ATTRIBUTES:
-                span._attributes.pop(key, None)  # the attributes of an ended span
-        return self._inner.export(spans)
-    def shutdown(self): self._inner.shutdown()
+        return self._inner.export([without_text(span) for span in spans])
+
+    def force_flush(self, timeout_millis=30000):
+        return self._inner.force_flush(timeout_millis)
+
+    def shutdown(self):
+        self._inner.shutdown()
 ```
+
+Ended spans are shared between all exporters and must not be changed: the example exports a copy.
+(The test `test_the_runbook_exporter_example_drops_text_and_keeps_the_rest` runs this code block.)
 
 The `mcp` library makes its own spans. They can hold exception text in events and in status
 descriptions, and `TEXT_ATTRIBUTES` does not cover them. An application that must send no text
