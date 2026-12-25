@@ -77,6 +77,26 @@ telemetry.close()
     assert point.as_int == 3
 
 
+def test_the_duration_of_a_database_call_has_the_buckets_of_the_standard(otlp: Address) -> None:
+    # OpenTelemetry's database packages make this histogram with no buckets of their own.
+    run_program(
+        """
+telemetry = setup_telemetry(service_name="app")
+calls = metrics.get_meter("some.library").create_histogram("db.client.operation.duration", unit="s")
+calls.record(0.004, {"db.operation.name": "SELECT"})
+telemetry.close()
+""",
+        otlp_env(otlp.url),
+    )
+    [point] = otlp.metrics()["db.client.operation.duration"].histogram.data_points
+    assert attributes(point) == {"db.operation.name": "SELECT"}
+    assert tuple(point.explicit_bounds) == (
+        *(0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1),
+        *(0.25, 0.5, 1, 2.5, 5, 10),
+    )
+    assert point.bucket_counts[2] == 1
+
+
 @pytest.mark.parametrize(
     ("setting", "on"), [("none", False), ("prometheus", False), ("", True), ("otlp", True)]
 )
