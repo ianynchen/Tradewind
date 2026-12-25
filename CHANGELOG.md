@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- `setup_telemetry` gives `db.client.operation.duration` the buckets of the standard, 0.001 to 10 s
+  (MERIDIAN-255). The database packages of OpenTelemetry for Python do not set them, so each query was
+  in the bucket 0 to 5 s and its 95% value was 4.75 s. The counts were right.
 - A Cursor call of a caller's tool is stored as `tool_use` with the tool's name and arguments. Before,
   the stored name was `mcp` and the input held the bridge's wrapper (`providerIdentifier`, `toolName`).
 - An abandoned turn (a `break` out of `Session.stream()`) closes the engine stream of the Claude,
