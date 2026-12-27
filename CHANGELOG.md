@@ -46,6 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the release notes are generated from the PRs merged since the previous tag.
 
 ### Added
+- `BuiltinTools.allow_certificate_service` (default false): the Claude backend sets the sandbox's
+  `enableWeakerNetworkIsolation`, so a sandboxed command can use the macOS certificate service. .NET
+  needs it to download packages (a live check showed that the TLS connection fails without it).
 - Two standard OpenTelemetry metrics: `gen_ai.invoke_agent.duration` for each turn and
   `gen_ai.execute_tool.duration` for each tool call, in seconds, with `error.type` on those that failed
   and the trace of the turn as example. No id and no text is an attribute. With no SDK they do nothing.

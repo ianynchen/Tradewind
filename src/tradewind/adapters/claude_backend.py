@@ -907,7 +907,8 @@ def _make_can_use_tool(
     through the gate as a `shell`, `file_read` or `file_write` action
     (`claude_builtin_action`); the broker still gets the tool's own name
     and input. A `SandboxNetworkAccess` request is denied at once: the
-    session's `allowed_domains` are the only hosts."""
+    session's `allowed_domains` are the only hosts (except what
+    `allow_certificate_service` opens)."""
 
     async def can_use_tool(
         tool_name: str, tool_input: dict[str, Any], context: ToolPermissionContext
@@ -1043,13 +1044,17 @@ def _builtin_sandbox(builtin: BuiltinTools) -> dict[str, Any]:
     network: dict[str, Any] = {"allowedDomains": list(builtin.allowed_domains)}
     if builtin.allow_local_binding:
         network["allowLocalBinding"] = True
-    return {
+    sandbox: dict[str, Any] = {
         "enabled": True,
         "failIfUnavailable": True,
         "autoAllowBashIfSandboxed": False,
         "allowUnsandboxedCommands": False,
         "network": network,
     }
+    if builtin.allow_certificate_service:
+        # the SDK's type has no such key; the CLI reads it
+        sandbox["enableWeakerNetworkIsolation"] = True
+    return sandbox
 
 
 def _isolated_from_options(backend_options: dict[str, Any]) -> bool:
