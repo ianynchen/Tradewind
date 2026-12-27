@@ -34,7 +34,7 @@ sandbox runs unsandboxed when it cannot start, unless `failIfUnavailable` is set
 4. **A backend floor rule** `floor.builtin_write_outside`: a write outside the writable folders, or
    in `.git`, is denied, because `Edit` and `Write` are not sandboxed and git would run a hook
    later outside the sandbox. Paths are resolved (symlinks followed) against the session `cwd`.
-5. **Network is the setting's list.** A `SandboxNetworkAccess` request is denied at once; it is not
+5. **Network is the setting's list** (except what `allow_certificate_service` opens). A `SandboxNetworkAccess` request is denied at once; it is not
    a model call and has no id in the stream.
 
 Alternatives considered: no hook (the engine would allow reads and `ls` unseen); a deny list only
