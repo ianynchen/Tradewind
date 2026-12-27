@@ -1043,13 +1043,17 @@ def _builtin_sandbox(builtin: BuiltinTools) -> dict[str, Any]:
     network: dict[str, Any] = {"allowedDomains": list(builtin.allowed_domains)}
     if builtin.allow_local_binding:
         network["allowLocalBinding"] = True
-    return {
+    sandbox: dict[str, Any] = {
         "enabled": True,
         "failIfUnavailable": True,
         "autoAllowBashIfSandboxed": False,
         "allowUnsandboxedCommands": False,
         "network": network,
     }
+    if builtin.allow_certificate_service:
+        # the SDK's type has no such key; the CLI reads it
+        sandbox["enableWeakerNetworkIsolation"] = True
+    return sandbox
 
 
 def _isolated_from_options(backend_options: dict[str, Any]) -> bool:

@@ -2500,6 +2500,18 @@ def test_options_with_builtin_local_binding(tmp_path: Any) -> None:
     assert options.sandbox["network"] == {"allowedDomains": ["pypi.org"], "allowLocalBinding": True}
 
 
+@pytest.mark.parametrize("on", [True, False])
+def test_options_with_the_certificate_service(tmp_path: Any, on: bool) -> None:
+    """On macOS some programs (.NET, some Go tools) can check a TLS certificate only with the
+    certificate service of the system; the sandbox refuses it by default."""
+    builtin = _builtin_setting(tmp_path, allow_certificate_service=on)
+
+    options = _options(_builtin_ctx(tmp_path, builtin))
+
+    assert options.sandbox.get("enableWeakerNetworkIsolation", False) is on
+    assert options.sandbox["network"] == {"allowedDomains": ["pypi.org"]}
+
+
 def test_the_backend_offers_builtin_tools_and_its_floor() -> None:
     backend = ClaudeBackend(_profile(), NativeStoreConfig())
 

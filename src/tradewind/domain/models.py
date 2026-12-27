@@ -345,7 +345,9 @@ class BuiltinTools(BaseModel):
     """The session's setting for the engine's own file and shell tools, which
     run in a sandbox. `env` is stored in the snapshot, so it is never a
     secret; `env_allow` names are kept, and a trailing `*` makes a prefix.
-    `allow_local_binding` lets a sandboxed command listen on a local port."""
+    `allow_local_binding` lets a sandboxed command listen on a local port.
+    `allow_certificate_service` (macOS) lets it use the system's certificate
+    service, through which a program can also send data out."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -356,6 +358,7 @@ class BuiltinTools(BaseModel):
     env_allow: tuple[str, ...] = ()
     env: dict[str, str] = {}
     allow_local_binding: bool = False
+    allow_certificate_service: bool = False
 
     @field_validator("tools")
     @classmethod
