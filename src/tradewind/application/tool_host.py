@@ -438,7 +438,8 @@ class ToolHost:
         `_STOP_SOCKET_GRACE_S` seconds every such tool is force-stopped
         (cancelled through its own scope, which overrides the shield), a
         WARNING naming the tool is logged, and this returns once the server
-        has wound down.
+        has wound down. A cancelled anyio scope of the caller does not
+        shorten this wait: else the socket and its folder would stay behind.
         """
         listener = self._socket_listener
         keeper = self._socket_keeper
