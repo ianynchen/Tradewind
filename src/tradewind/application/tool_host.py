@@ -465,6 +465,9 @@ class ToolHost:
                 scope.cancel()
             await keeper
         socket_path.unlink(missing_ok=True)
+        if self._socket_dir is None:  # else the folder is the caller's
+            with contextlib.suppress(OSError):
+                socket_path.parent.rmdir()
         self._socket_listener = None
         self._socket_keeper = None
         self._socket_stop = None
