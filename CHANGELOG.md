@@ -8,8 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- `ToolHost.stop_socket()` also removes the temporary folder that it made for the socket (MERIDIAN-290).
-  Before, each session left one empty `tradewind-tp-*` folder. A `socket_dir` of the caller stays.
+- `ToolHost` also removes the temporary folder that it made for its socket (MERIDIAN-290). Before, each Codex
+  turn left one empty `tradewind-tp-*` folder. After a cancel from an anyio scope around the turn, the socket
+  file stayed too. A `socket_dir` of the caller stays.
 - `setup_telemetry` gives `db.client.operation.duration` the buckets of the standard, 0.001 to 10 s
   (MERIDIAN-255). The database packages of OpenTelemetry for Python do not set them, so each query was
   in the bucket 0 to 5 s and its 95% value was 4.75 s. The counts were right.

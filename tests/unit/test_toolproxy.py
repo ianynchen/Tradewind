@@ -427,6 +427,46 @@ async def test_stop_socket_keeps_the_folder_of_the_caller(short_dir: Path) -> No
     assert short_dir.is_dir()
 
 
+@pytest.fixture
+def temp(short_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The temp folder of the host, in place of the system's."""
+    monkeypatch.setattr(tempfile, "tempdir", str(short_dir))
+    return short_dir
+
+
+async def test_a_cancel_from_outside_leaves_no_socket_and_no_folder(temp: Path) -> None:
+    with anyio.move_on_after(0.2) as scope:
+        async with ToolHost([_echo_tool()], [], _resolve_ref_raises) as host:
+            await host.serve_socket()
+            await anyio.sleep_forever()
+    assert scope.cancelled_caught
+    assert list(temp.iterdir()) == []
+
+
+@pytest.mark.parametrize("steps", range(1, 9))
+async def test_a_cancel_while_the_socket_starts_leaves_no_folder(temp: Path, steps: int) -> None:
+    host = ToolHost([_echo_tool()], [], _resolve_ref_raises)
+    serving = asyncio.ensure_future(host.serve_socket())
+    for _ in range(steps):
+        await asyncio.sleep(0)
+    serving.cancel()
+    await asyncio.wait({serving})
+    await host.stop_socket()
+    assert list(temp.iterdir()) == []
+
+
+async def test_a_socket_that_cannot_start_leaves_no_folder(
+    temp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def refuse(_path: Path) -> None:
+        raise OSError("no")
+
+    monkeypatch.setattr(anyio, "create_unix_listener", refuse)
+    with pytest.raises(OSError, match="no"):
+        await ToolHost([_echo_tool()], [], _resolve_ref_raises).serve_socket()
+    assert list(temp.iterdir()) == []
+
+
 async def test_stop_socket_is_a_no_op_when_no_socket_is_running() -> None:
     host = ToolHost([], [], _resolve_ref_raises)
 
