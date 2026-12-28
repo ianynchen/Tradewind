@@ -19,6 +19,7 @@ keeps it.
 |---|---|
 | `tools` | One or more of the six names, each once. |
 | `writable` | Absolute folders that Bash and the file tools may write, besides the session `cwd`. |
+| `sandbox_writable` | Absolute paths, or glob patterns, that only a sandboxed command may write (default none); `Edit` and `Write` are refused there. Use it for a place that a build tool insists on, such as a system temp folder. The file tools do not run in the sandbox and their check follows links, so a command could make a link at such a path and lead them out. |
 | `deny_read` | Absolute files or folders that `Read`, `Grep`, `Glob` and a sandboxed shell cannot read. |
 | `allowed_domains` | The hosts that the sandbox may reach. |
 | `env_allow` | Names (a trailing `*` is a prefix) of the caller's variables the engine keeps. Every other variable of the process is passed as `""`. |
@@ -40,7 +41,7 @@ The caller must keep what the engine needs to start in `env_allow` (for example 
 - `tools`: the named tools (and `WebSearch` when web search is on).
 - `sandbox`: `enabled`, `failIfUnavailable`, `autoAllowBashIfSandboxed: false`,
   `allowUnsandboxedCommands: false`, `network.allowedDomains`, and `network.allowLocalBinding`
-  when `allow_local_binding` is set, and `enableWeakerNetworkIsolation` when
+  when `allow_local_binding` is set, `filesystem.allowWrite` with `sandbox_writable`, and `enableWeakerNetworkIsolation` when
   `allow_certificate_service` is set. `failIfUnavailable` is needed:
   its CLI default is false, and then a command runs unsandboxed when the sandbox cannot start.
 - `add_dirs`: `writable`. The sandbox lets Bash write the `cwd`, these folders and the CLI's own

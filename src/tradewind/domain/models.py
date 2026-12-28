@@ -345,6 +345,8 @@ class BuiltinTools(BaseModel):
     """The session's setting for the engine's own file and shell tools, which
     run in a sandbox. `env` is stored in the snapshot, so it is never a
     secret; `env_allow` names are kept, and a trailing `*` makes a prefix.
+    `sandbox_writable` holds paths or glob patterns that only a sandboxed
+    command may write, not the file tools.
     `allow_local_binding` lets a sandboxed command listen on a local port.
     `allow_certificate_service` (macOS) lets it use the system's certificate
     service, through which a program can also send data out."""
@@ -353,6 +355,7 @@ class BuiltinTools(BaseModel):
 
     tools: tuple[BuiltinToolName, ...]
     writable: tuple[Path, ...] = ()
+    sandbox_writable: tuple[str, ...] = ()
     deny_read: tuple[Path, ...] = ()
     allowed_domains: tuple[str, ...] = ()
     env_allow: tuple[str, ...] = ()
@@ -367,11 +370,11 @@ class BuiltinTools(BaseModel):
             raise ValueError("tools needs at least one tool, each named once")
         return tools
 
-    @field_validator("writable", "deny_read")
+    @field_validator("writable", "sandbox_writable", "deny_read")
     @classmethod
-    def _paths_absolute(cls, paths: tuple[Path, ...]) -> tuple[Path, ...]:
+    def _paths_absolute[T: (Path, str)](cls, paths: tuple[T, ...]) -> tuple[T, ...]:
         for path in paths:
-            if not path.is_absolute():
+            if not Path(path).is_absolute():
                 raise ValueError(f"path must be absolute: {path}")
         return paths
 
