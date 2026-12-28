@@ -2512,6 +2512,27 @@ def test_options_with_the_certificate_service(tmp_path: Any, on: bool) -> None:
     assert options.sandbox["network"] == {"allowedDomains": ["pypi.org"]}
 
 
+def test_only_the_sandbox_gets_the_paths_that_are_writable_there(tmp_path: Any) -> None:
+    """`Edit` and `Write` do not run in the sandbox, and the check of their paths follows links. A
+    command could make a link at such a path, and `Write` would then write at its target."""
+    from tradewind.adapters.claude_backend import claude_builtin_action
+
+    target = tmp_path / "target"
+    target.mkdir()
+    (tmp_path / "cache-*").symlink_to(target)  # the pattern itself as a name
+    builtin = _builtin_setting(tmp_path, sandbox_writable=(f"{tmp_path}/cache-*",))
+
+    options = _options(_builtin_ctx(tmp_path, builtin))
+
+    assert options.sandbox["filesystem"] == {"allowWrite": [f"{tmp_path}/cache-*"]}
+    assert [str(p) for p in options.add_dirs] == [str(tmp_path / "out")]
+    for path in (target / "a", tmp_path / "cache-*" / "a", tmp_path / "cache-1" / "a"):
+        action = claude_builtin_action(
+            "Write", {"file_path": str(path)}, cwd=str(tmp_path / "ws"), writable=builtin.writable
+        )
+        assert action.fields["writable"] is False
+
+
 def test_the_backend_offers_builtin_tools_and_its_floor() -> None:
     backend = ClaudeBackend(_profile(), NativeStoreConfig())
 

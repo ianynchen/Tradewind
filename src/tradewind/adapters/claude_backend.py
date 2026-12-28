@@ -1051,6 +1051,10 @@ def _builtin_sandbox(builtin: BuiltinTools) -> dict[str, Any]:
         "allowUnsandboxedCommands": False,
         "network": network,
     }
+    if builtin.sandbox_writable:
+        # not in `add_dirs` or in the check of `Edit` and `Write`: they are not sandboxed, and a link
+        # that a command makes at such a path would lead them out
+        sandbox["filesystem"] = {"allowWrite": list(builtin.sandbox_writable)}
     if builtin.allow_certificate_service:
         # the SDK's type has no such key; the CLI reads it
         sandbox["enableWeakerNetworkIsolation"] = True

@@ -46,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the release notes are generated from the PRs merged since the previous tag.
 
 ### Added
+- `BuiltinTools.sandbox_writable` (default none): paths or glob patterns that a sandboxed command may
+  write and the file tools may not (MERIDIAN-278). `writable` opens a folder to both.
 - `BuiltinTools.allow_certificate_service` (default false): the Claude backend sets the sandbox's
   `enableWeakerNetworkIsolation`, so a sandboxed command can use the macOS certificate service. .NET
   needs it to download packages (a live check showed that the TLS connection fails without it).

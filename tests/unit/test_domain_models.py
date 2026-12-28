@@ -279,6 +279,7 @@ def test_builtin_tools_round_trip_through_the_snapshot() -> None:
     original = BuiltinTools(
         tools=("Read", "Bash"),
         writable=(Path("/work/extra"),),
+        sandbox_writable=("/work/cache-*",),
         deny_read=(Path("/work/secret.txt"),),
         allowed_domains=("example.com",),
         env_allow=("PATH", "LC_*"),
@@ -298,6 +299,7 @@ def test_a_snapshot_before_the_sandbox_permissions_reads_as_false() -> None:
 
     assert builtin is not None and builtin.allow_local_binding is False
     assert builtin.allow_certificate_service is False
+    assert builtin.sandbox_writable == ()
 
 
 @pytest.mark.parametrize(
@@ -308,6 +310,7 @@ def test_a_snapshot_before_the_sandbox_permissions_reads_as_false() -> None:
         {"tools": ("WebFetch",)},
         {"tools": ("Read",), "writable": (Path("rel/dir"),)},
         {"tools": ("Read",), "deny_read": (Path("rel/file"),)},
+        {"tools": ("Bash",), "sandbox_writable": ("rel/*",)},
     ],
 )
 def test_builtin_tools_refuse_a_bad_setting(bad: dict[str, Any]) -> None:
