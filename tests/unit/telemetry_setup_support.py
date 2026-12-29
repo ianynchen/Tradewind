@@ -221,7 +221,7 @@ def run_turn(
             TradewindConfig(
                 profiles={"default": profile},
                 default_profile="default",
-                store=Path(tempfile.mkdtemp()) / "s.db",
+                store=Path(folder) / "s.db",
                 trace_text=trace_text,
             )
         )
@@ -229,4 +229,5 @@ def run_turn(
         session = await client.create("33333333-3333-3333-3333-333333333333", SessionOptions())
         await session.run(prompt)
 
-    anyio.run(turn)
+    with tempfile.TemporaryDirectory() as folder:
+        anyio.run(turn)

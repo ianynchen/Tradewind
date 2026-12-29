@@ -330,7 +330,11 @@ class ToolHost:
             # ~104-108 bytes (`sockaddr_un.sun_path`), and a caller-supplied
             # `socket_dir` can already be deep (e.g. a system tempdir).
             socket_path = socket_dir / f"{uuid.uuid4().hex[:8]}.sock"
-            listener = await anyio.create_unix_listener(socket_path)
+            try:
+                listener = await anyio.create_unix_listener(socket_path)
+            except BaseException:
+                self._remove_socket(socket_path)
+                raise
             ready = anyio.Event()
             stop = anyio.Event()
             # A plain `asyncio.Task` running `_socket_keeper_run`, not a
@@ -384,7 +388,7 @@ class ToolHost:
                     stop.set()
                     await listener.aclose()
                     await keeper
-                socket_path.unlink(missing_ok=True)
+                self._remove_socket(socket_path)
                 self._socket_listener = None
                 self._socket_keeper = None
                 self._socket_stop = None
@@ -434,7 +438,8 @@ class ToolHost:
         `_STOP_SOCKET_GRACE_S` seconds every such tool is force-stopped
         (cancelled through its own scope, which overrides the shield), a
         WARNING naming the tool is logged, and this returns once the server
-        has wound down.
+        has wound down. A cancelled anyio scope of the caller does not
+        shorten this wait: else the socket and its folder would stay behind.
         """
         listener = self._socket_listener
         keeper = self._socket_keeper
@@ -451,24 +456,34 @@ class ToolHost:
                 "itself, and hits the same deadlock undetected -- never call "
                 "stop_socket() from a tool handler served by this socket.)"
             )
-        stop.set()
-        await listener.aclose()
-        # Waits for the keeper's own TaskGroup to fully wind down. `asyncio.
-        # wait` with a timeout does not cancel `keeper` when it expires.
-        done, _ = await asyncio.wait({keeper}, timeout=_STOP_SOCKET_GRACE_S)
-        if not done:
-            for scope, tool_name in list(self._shielded_calls.items()):
-                _logger.warning(
-                    "approved tool did not finish within the socket stop grace; force-stopped",
-                    extra={"tool": tool_name, "grace_s": _STOP_SOCKET_GRACE_S},
-                )
-                scope.cancel()
-            await keeper
-        socket_path.unlink(missing_ok=True)
+        # Shielded: a caller's cancelled scope (`anyio.fail_after` around a turn) would
+        # end each await here, and leave the socket and its folder behind.
+        with anyio.CancelScope(shield=True):
+            stop.set()
+            await listener.aclose()
+            # Waits for the keeper's own TaskGroup to fully wind down. `asyncio.
+            # wait` with a timeout does not cancel `keeper` when it expires.
+            done, _ = await asyncio.wait({keeper}, timeout=_STOP_SOCKET_GRACE_S)
+            if not done:
+                for scope, tool_name in list(self._shielded_calls.items()):
+                    _logger.warning(
+                        "approved tool did not finish within the socket stop grace; force-stopped",
+                        extra={"tool": tool_name, "grace_s": _STOP_SOCKET_GRACE_S},
+                    )
+                    scope.cancel()
+                await keeper
+        self._remove_socket(socket_path)
         self._socket_listener = None
         self._socket_keeper = None
         self._socket_stop = None
         self._socket_path = None
+
+    def _remove_socket(self, socket_path: Path) -> None:
+        """Removes the socket file, and its folder when it is not the caller's."""
+        socket_path.unlink(missing_ok=True)
+        if self._socket_dir is None:
+            with contextlib.suppress(OSError):
+                socket_path.parent.rmdir()
 
     async def _handle_socket_connection(self, stream: SocketStream) -> None:
         buffered = BufferedByteReceiveStream(stream)

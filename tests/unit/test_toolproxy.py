@@ -11,6 +11,7 @@ import asyncio
 import os
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 import anyio
@@ -23,6 +24,13 @@ from mcp_types import TextContent
 from tradewind.application.tool_host import ToolHost
 from tradewind.domain.models import Tool
 from tradewind.toolproxy import protocol
+
+
+@pytest.fixture
+def short_dir() -> Iterator[Path]:
+    """A unix socket path has a limit of 104 characters; `tmp_path` can be too long for it."""
+    with tempfile.TemporaryDirectory(prefix="tw-", dir="/tmp") as folder:
+        yield Path(folder)
 
 
 def _resolve_ref_raises(_ref: str) -> str:
@@ -180,7 +188,9 @@ async def test_serve_socket_concurrent_first_callers_start_only_one_listener(
     assert len(set(results)) == 1
 
 
-async def test_serve_socket_cancelled_during_ready_wait_leaves_no_orphaned_socket() -> None:
+async def test_serve_socket_cancelled_during_ready_wait_leaves_no_orphaned_socket(
+    short_dir: Path,
+) -> None:
     """Fix round 2, Important: `serve_socket` assigns `_socket_listener`/
     `_socket_keeper`/`_socket_stop`/`_socket_path` *before* awaiting
     `ready.wait()`. If the caller is cancelled while suspended there, the
@@ -192,7 +202,7 @@ async def test_serve_socket_cancelled_during_ready_wait_leaves_no_orphaned_socke
     while `serve_socket()` is genuinely suspended at `ready.wait()` (not a
     race against the real keeper reaching it first).
     """
-    socket_dir = Path(tempfile.mkdtemp(prefix="tw-cancel-"))
+    socket_dir = short_dir
     host = ToolHost([_echo_tool()], [], _resolve_ref_raises, socket_dir=socket_dir)
     keeper_started = anyio.Event()
     release_keeper = anyio.Event()
@@ -403,6 +413,60 @@ async def test_stop_socket_removes_the_socket_file() -> None:
     assert not socket_path.exists()
 
 
+async def test_stop_socket_removes_the_folder_that_the_host_made() -> None:
+    host = ToolHost([_echo_tool()], [], _resolve_ref_raises)
+    folder = (await host.serve_socket()).parent
+    await host.stop_socket()
+    assert not folder.exists()
+
+
+async def test_stop_socket_keeps_the_folder_of_the_caller(short_dir: Path) -> None:
+    host = ToolHost([_echo_tool()], [], _resolve_ref_raises, socket_dir=short_dir)
+    await host.serve_socket()
+    await host.stop_socket()
+    assert short_dir.is_dir()
+
+
+@pytest.fixture
+def temp(short_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The temp folder of the host, in place of the system's."""
+    monkeypatch.setattr(tempfile, "tempdir", str(short_dir))
+    return short_dir
+
+
+async def test_a_cancel_from_outside_leaves_no_socket_and_no_folder(temp: Path) -> None:
+    with anyio.move_on_after(0.2) as scope:
+        async with ToolHost([_echo_tool()], [], _resolve_ref_raises) as host:
+            await host.serve_socket()
+            await anyio.sleep_forever()
+    assert scope.cancelled_caught
+    assert list(temp.iterdir()) == []
+
+
+@pytest.mark.parametrize("steps", range(1, 9))
+async def test_a_cancel_while_the_socket_starts_leaves_no_folder(temp: Path, steps: int) -> None:
+    host = ToolHost([_echo_tool()], [], _resolve_ref_raises)
+    serving = asyncio.ensure_future(host.serve_socket())
+    for _ in range(steps):
+        await asyncio.sleep(0)
+    serving.cancel()
+    await asyncio.wait({serving})
+    await host.stop_socket()
+    assert list(temp.iterdir()) == []
+
+
+async def test_a_socket_that_cannot_start_leaves_no_folder(
+    temp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def refuse(_path: Path) -> None:
+        raise OSError("no")
+
+    monkeypatch.setattr(anyio, "create_unix_listener", refuse)
+    with pytest.raises(OSError, match="no"):
+        await ToolHost([_echo_tool()], [], _resolve_ref_raises).serve_socket()
+    assert list(temp.iterdir()) == []
+
+
 async def test_stop_socket_is_a_no_op_when_no_socket_is_running() -> None:
     host = ToolHost([], [], _resolve_ref_raises)
 
@@ -451,8 +515,8 @@ async def test_aexit_stops_the_socket_server_too() -> None:
     assert not socket_path.exists()
 
 
-async def test_serve_socket_uses_configured_socket_dir() -> None:
-    socket_dir = Path(tempfile.mkdtemp(prefix="tw-cfg-"))
+async def test_serve_socket_uses_configured_socket_dir(short_dir: Path) -> None:
+    socket_dir = short_dir
     host = ToolHost([_echo_tool()], [], _resolve_ref_raises, socket_dir=socket_dir)
 
     socket_path = await host.serve_socket()
@@ -477,11 +541,13 @@ async def test_serve_socket_default_dir_is_mode_0o700() -> None:
         await host.stop_socket()
 
 
-async def test_serve_socket_creates_missing_caller_dir_as_mode_0o700_regardless_of_umask() -> None:
+async def test_serve_socket_creates_missing_caller_dir_as_mode_0o700_regardless_of_umask(
+    short_dir: Path,
+) -> None:
     """A caller-supplied `socket_dir` that doesn't exist yet must still end
     up owner-only -- forced past a permissive umask, not just whatever
     `mkdir`'s masked `mode` happens to leave behind."""
-    parent = Path(tempfile.mkdtemp(prefix="tw-parent-"))
+    parent = short_dir
     socket_dir = parent / "sockets"
     assert not socket_dir.exists()
     host = ToolHost([_echo_tool()], [], _resolve_ref_raises, socket_dir=socket_dir)
@@ -497,11 +563,13 @@ async def test_serve_socket_creates_missing_caller_dir_as_mode_0o700_regardless_
         await host.stop_socket()
 
 
-async def test_serve_socket_does_not_touch_permissions_of_a_preexisting_caller_dir() -> None:
+async def test_serve_socket_does_not_touch_permissions_of_a_preexisting_caller_dir(
+    short_dir: Path,
+) -> None:
     """A caller-supplied `socket_dir` that already exists keeps whatever
     permissions the caller gave it -- `serve_socket` only forces `0o700` on
     a directory it creates itself."""
-    socket_dir = Path(tempfile.mkdtemp(prefix="tw-existing-"))
+    socket_dir = short_dir
     socket_dir.chmod(0o755)
     host = ToolHost([_echo_tool()], [], _resolve_ref_raises, socket_dir=socket_dir)
 
