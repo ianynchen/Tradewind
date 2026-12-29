@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `BuiltinTools.allow_unix_sockets` (default empty; MERIDIAN-158): absolute paths of Unix sockets that a
+  sandboxed command may use. The Claude backend sets the sandbox's `network.allowUnixSockets`. macOS only.
+  The socket of a service can give a command all rights of that service.
+
 ### Fixed
 - `ToolHost` also removes the temporary folder that it made for its socket (MERIDIAN-290). Before, each Codex
   turn left one empty `tradewind-tp-*` folder. After a cancel from an anyio scope around the turn, the socket

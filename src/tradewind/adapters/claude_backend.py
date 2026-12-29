@@ -908,7 +908,7 @@ def _make_can_use_tool(
     (`claude_builtin_action`); the broker still gets the tool's own name
     and input. A `SandboxNetworkAccess` request is denied at once: the
     session's `allowed_domains` are the only hosts (except what
-    `allow_certificate_service` opens)."""
+    `allow_certificate_service` and `allow_unix_sockets` open)."""
 
     async def can_use_tool(
         tool_name: str, tool_input: dict[str, Any], context: ToolPermissionContext
@@ -1044,6 +1044,15 @@ def _builtin_sandbox(builtin: BuiltinTools) -> dict[str, Any]:
     network: dict[str, Any] = {"allowedDomains": list(builtin.allowed_domains)}
     if builtin.allow_local_binding:
         network["allowLocalBinding"] = True
+    if builtin.allow_unix_sockets:
+        # the sandbox refuses a socket that is named only by a link
+        network["allowUnixSockets"] = list(
+            dict.fromkeys(
+                variant
+                for path in builtin.allow_unix_sockets
+                for variant in (str(path), str(path.resolve()))
+            )
+        )
     sandbox: dict[str, Any] = {
         "enabled": True,
         "failIfUnavailable": True,

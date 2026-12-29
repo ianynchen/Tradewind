@@ -349,7 +349,9 @@ class BuiltinTools(BaseModel):
     command may write, not the file tools.
     `allow_local_binding` lets a sandboxed command listen on a local port.
     `allow_certificate_service` (macOS) lets it use the system's certificate
-    service, through which a program can also send data out."""
+    service, through which a program can also send data out.
+    `allow_unix_sockets` (macOS) names sockets that a sandboxed command may use;
+    the socket of a service can give a command all rights of that service."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -362,6 +364,7 @@ class BuiltinTools(BaseModel):
     env: dict[str, str] = {}
     allow_local_binding: bool = False
     allow_certificate_service: bool = False
+    allow_unix_sockets: tuple[Path, ...] = ()
 
     @field_validator("tools")
     @classmethod
@@ -370,7 +373,7 @@ class BuiltinTools(BaseModel):
             raise ValueError("tools needs at least one tool, each named once")
         return tools
 
-    @field_validator("writable", "sandbox_writable", "deny_read")
+    @field_validator("writable", "sandbox_writable", "deny_read", "allow_unix_sockets")
     @classmethod
     def _paths_absolute[T: (Path, str)](cls, paths: tuple[T, ...]) -> tuple[T, ...]:
         for path in paths:

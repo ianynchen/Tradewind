@@ -25,6 +25,7 @@ keeps it.
 | `env_allow` | Names (a trailing `*` is a prefix) of the caller's variables the engine keeps. Every other variable of the process is passed as `""`. |
 | `env` | Values set on top. They are stored in the snapshot, so never put a secret here. |
 | `allow_local_binding` | A sandboxed command may listen on a local port (default false). Gradle needs it for its file locks, and a test that starts a local server needs it. Other local processes can then connect to that port. The SDK documents the setting as macOS only. |
+| `allow_unix_sockets` | Absolute paths of Unix sockets that a sandboxed command may use (default none). The socket of a service can give a command all rights of that service: name only a socket whose service the command may fully control. The backend passes each path as given and with links resolved, because the sandbox refuses a socket that is named only by a link. macOS only. |
 | `allow_certificate_service` | A sandboxed command may use the macOS certificate service, `com.apple.trustd.agent` (default false). .NET needs it to check a TLS certificate, and so do some Go tools. A program can send data through this service to a host that is not in `allowed_domains`: set it only where it is needed. No effect on Linux. Live check (2026-12-27, macOS 27.3, CLI 2.1.332, .NET SDK 11.0.101): `dotnet restore` of a project with one package fails with `NU1301` when it is off, and works when it is on. |
 
 To change the setting of a stored session, use `resume(options=...)`: `ensure()` keeps the stored one.
@@ -41,7 +42,7 @@ The caller must keep what the engine needs to start in `env_allow` (for example 
 - `tools`: the named tools (and `WebSearch` when web search is on).
 - `sandbox`: `enabled`, `failIfUnavailable`, `autoAllowBashIfSandboxed: false`,
   `allowUnsandboxedCommands: false`, `network.allowedDomains`, and `network.allowLocalBinding`
-  when `allow_local_binding` is set, `filesystem.allowWrite` with `sandbox_writable`, and `enableWeakerNetworkIsolation` when
+  when `allow_local_binding` is set, `network.allowUnixSockets` with `allow_unix_sockets`, `filesystem.allowWrite` with `sandbox_writable`, and `enableWeakerNetworkIsolation` when
   `allow_certificate_service` is set. `failIfUnavailable` is needed:
   its CLI default is false, and then a command runs unsandboxed when the sandbox cannot start.
 - `add_dirs`: `writable`. The sandbox lets Bash write the `cwd`, these folders and the CLI's own
