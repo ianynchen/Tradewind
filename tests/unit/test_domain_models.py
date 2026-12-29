@@ -286,6 +286,7 @@ def test_builtin_tools_round_trip_through_the_snapshot() -> None:
         env={"MODE": "ci"},
         allow_local_binding=True,
         allow_certificate_service=True,
+        allow_unix_sockets=(Path("/work/service.sock"),),
     )
     snap = SessionOptions(builtin=original).snapshot()
 
@@ -300,6 +301,7 @@ def test_a_snapshot_before_the_sandbox_permissions_reads_as_false() -> None:
     assert builtin is not None and builtin.allow_local_binding is False
     assert builtin.allow_certificate_service is False
     assert builtin.sandbox_writable == ()
+    assert builtin.allow_unix_sockets == ()
 
 
 @pytest.mark.parametrize(
@@ -311,6 +313,7 @@ def test_a_snapshot_before_the_sandbox_permissions_reads_as_false() -> None:
         {"tools": ("Read",), "writable": (Path("rel/dir"),)},
         {"tools": ("Read",), "deny_read": (Path("rel/file"),)},
         {"tools": ("Bash",), "sandbox_writable": ("rel/*",)},
+        {"tools": ("Bash",), "allow_unix_sockets": (Path("rel/service.sock"),)},
     ],
 )
 def test_builtin_tools_refuse_a_bad_setting(bad: dict[str, Any]) -> None:

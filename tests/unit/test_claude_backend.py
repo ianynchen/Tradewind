@@ -11,6 +11,7 @@ a real live session is `tests/conformance/test_claude.py` /
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -2498,6 +2499,24 @@ def test_options_with_builtin_local_binding(tmp_path: Any) -> None:
     options = _options(_builtin_ctx(tmp_path, builtin))
 
     assert options.sandbox["network"] == {"allowedDomains": ["pypi.org"], "allowLocalBinding": True}
+
+
+def test_options_with_a_unix_socket(tmp_path: Any) -> None:
+    """A command can reach a service on the computer only through a socket that the caller names."""
+    builtin = _builtin_setting(tmp_path, allow_unix_sockets=(Path("/x/service.sock"),))
+
+    options = _options(_builtin_ctx(tmp_path, builtin))
+
+    assert options.sandbox["network"] == {
+        "allowedDomains": ["pypi.org"],
+        "allowUnixSockets": ["/x/service.sock"],
+    }
+
+
+def test_options_without_a_unix_socket_have_no_key(tmp_path: Any) -> None:
+    options = _options(_builtin_ctx(tmp_path, _builtin_setting(tmp_path)))
+
+    assert options.sandbox["network"] == {"allowedDomains": ["pypi.org"]}
 
 
 @pytest.mark.parametrize("on", [True, False])

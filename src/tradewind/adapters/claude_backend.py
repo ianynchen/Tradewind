@@ -1044,6 +1044,8 @@ def _builtin_sandbox(builtin: BuiltinTools) -> dict[str, Any]:
     network: dict[str, Any] = {"allowedDomains": list(builtin.allowed_domains)}
     if builtin.allow_local_binding:
         network["allowLocalBinding"] = True
+    if builtin.allow_unix_sockets:
+        network["allowUnixSockets"] = [str(path) for path in builtin.allow_unix_sockets]
     sandbox: dict[str, Any] = {
         "enabled": True,
         "failIfUnavailable": True,
