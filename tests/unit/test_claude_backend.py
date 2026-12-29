@@ -2513,6 +2513,19 @@ def test_options_with_a_unix_socket(tmp_path: Any) -> None:
     }
 
 
+def test_options_with_a_linked_unix_socket(tmp_path: Any) -> None:
+    """The sandbox refuses a socket that is named only by a link, so the real path goes with it."""
+    real = tmp_path.resolve() / "real.sock"
+    link = tmp_path.resolve() / "link.sock"
+    link.symlink_to(real)
+    builtin = _builtin_setting(tmp_path, allow_unix_sockets=(link, real))
+
+    options = _options(_builtin_ctx(tmp_path, builtin))
+
+    assert options.sandbox["network"]["allowUnixSockets"] == [str(link), str(real)]
+    assert builtin.allow_unix_sockets == (link, real)
+
+
 def test_options_without_a_unix_socket_have_no_key(tmp_path: Any) -> None:
     options = _options(_builtin_ctx(tmp_path, _builtin_setting(tmp_path)))
 
